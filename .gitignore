@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.xcodeproj/
+build/
+.DS_Store
+build/
+dist/
+*.spec
+bot/

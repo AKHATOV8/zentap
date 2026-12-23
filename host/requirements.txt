@@ -1,0 +1,10 @@
+# 48.0.1 — последняя версия с готовой сборкой для Mac на Intel
+cryptography==48.0.1
+mss==10.2.0
+pillow==13.0.0
+pynput==1.8.2
+qrcode==8.3.1
+websockets==17.4
+pyobjc-framework-ScreenCaptureKit==13.1; sys_platform == "darwin"
+pyobjc-framework-libdispatch==13.1; sys_platform == "darwin"
+pyobjc-framework-AVFoundation==13.1; sys_platform == "darwin"

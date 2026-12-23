@@ -1,0 +1,659 @@
+"""ZenTap: показывает экран этого компьютера на iPhone и выполняет команды с него.
+
+Запуск: python zentap.py [адрес]
+адрес — что записать в QR-код, если автоматически выбран не тот (например, адрес Tailscale).
+"""
+import asyncio
+import base64
+import datetime
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
+from pathlib import Path
+from urllib.parse import unquote, urlencode
+
+import qrcode
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from pynput.keyboard import Controller as Keyboard, Key, KeyCode
+from pynput.mouse import Button, Controller as Mouse
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+import clipboard
+
+MAC = sys.platform == "darwin"
+if MAC:
+    from screen_mac import Screen
+else:
+    from screen_mss import Screen
+
+PORT = 8765
+# Качество картинки: наибольшая ширина кадра и качество JPEG
+QUALITY = {"low": (1280, 45), "normal": (1600, 60), "high": (2560, 85)}
+DEFAULTS = {"quality": "normal", "view_only": False, "confirm": False}
+SAVE = Path.home() / "Downloads" / "ZenTap"  # сюда складываются принятые файлы
+CHUNK = 96 * 1024  # файл идёт частями такого размера
+CLIP_LIMIT = 200_000  # текст длиннее в общий буфер обмена не передаётся
+FILE_LIMIT = 4 << 30
+DATA = Path.home() / ".zentap"
+
+# Буквы по коду клавиши, а не по символу: иначе ⌘C не сработает при русской раскладке.
+_MAC_CODES = {"a": 0, "z": 6, "x": 7, "c": 8, "v": 9}
+_MOD = Key.cmd if MAC else Key.ctrl
+
+
+def _letter(char):
+    return KeyCode.from_vk(_MAC_CODES[char] if MAC else ord(char.upper()))
+
+
+KEYS = {
+    "enter": (Key.enter,),
+    "backspace": (Key.backspace,),
+    "tab": (Key.tab,),
+    "esc": (Key.esc,),
+    "up": (Key.up,),
+    "down": (Key.down,),
+    "left": (Key.left,),
+    "right": (Key.right,),
+    "copy": (_MOD, _letter("c")),
+    "paste": (_MOD, _letter("v")),
+    "cut": (_MOD, _letter("x")),
+    "undo": (_MOD, _letter("z")),
+    "all": (_MOD, _letter("a")),
+    "search": (Key.cmd, Key.space) if MAC else (Key.cmd,),
+    "windows": (Key.cmd, Key.tab),  # «Представление задач» Windows; на Mac см. Input.handle
+    "delete": (Key.delete,),
+    "home": (Key.home,),
+    "end": (Key.end,),
+    "pageup": (Key.page_up,),
+    "pagedown": (Key.page_down,),
+    "play": (Key.media_play_pause,),
+    "prev": (Key.media_previous,),
+    "next": (Key.media_next,),
+    "mute": (Key.media_volume_mute,),
+    "volup": (Key.media_volume_up,),
+    "voldown": (Key.media_volume_down,),
+}
+BUTTONS = {"left": Button.left, "right": Button.right}
+SCROLL_STEP = 10 if MAC else 30  # сколько точек пальца в одном шаге прокрутки
+
+
+class Input:
+    """Выполняет команды телефона. Вызывать только из главного потока: этого требует macOS."""
+
+    def __init__(self, box, mouse, keyboard):
+        self.box, self.mouse, self.keyboard = box, mouse, keyboard
+        self.x = self.y = self.moved = 0.0
+        self.scroll = [0.0, 0.0]
+        self.held = False
+
+    def cursor(self):
+        left, top, width, height = self.box
+        x, y = self.mouse.position
+        return round((x - left) / width, 4), round((y - top) / height, 4)
+
+    def handle(self, m):
+        kind = m["t"]
+        if kind == "move":
+            self._move(float(m["dx"]), float(m["dy"]))
+        elif kind == "pos":
+            left, top, width, height = self.box
+            self.x = left + min(max(float(m["x"]), 0), 1) * (width - 1)
+            self.y = top + min(max(float(m["y"]), 0), 1) * (height - 1)
+            self.moved = time.monotonic()
+            self.mouse.position = (round(self.x), round(self.y))
+        elif kind == "click":
+            # macOS ждёт номер клика в событии, Windows сама складывает два клика в двойной
+            self.mouse.click(BUTTONS[m["b"]], 2 if MAC and m.get("n") == 2 else 1)
+        elif kind == "down":
+            self.mouse.press(Button.left)
+            self.held = True
+        elif kind == "up":
+            self.release()
+        elif kind == "scroll":
+            self._scroll(float(m["dx"]), float(m["dy"]))
+        elif kind == "key" and MAC and m["k"] == "windows":
+            # Сочетание клавиш Mission Control у каждого своё, а программа есть всегда.
+            subprocess.Popen(["open", "-a", "Mission Control"])
+        elif kind == "key":
+            *modifiers, key = KEYS[m["k"]]
+            with self.keyboard.pressed(*modifiers):
+                self.keyboard.tap(key)
+        elif kind == "text":
+            self.keyboard.type(m["s"])
+        else:
+            raise ValueError(f"неизвестная команда: {kind}")
+
+    def _move(self, dx, dy):
+        left, top, width, height = self.box
+        now = time.monotonic()
+        # Система отдаёт позицию с задержкой, поэтому во время движения считаем её сами.
+        if now - self.moved > 0.3:
+            self.x, self.y = self.mouse.position
+        self.moved = now
+        self.x = min(max(self.x + dx * width, left), left + width - 1)
+        self.y = min(max(self.y + dy * height, top), top + height - 1)
+        self.mouse.position = (round(self.x), round(self.y))
+
+    def _scroll(self, dx, dy):
+        self.scroll[0] += dx / SCROLL_STEP
+        self.scroll[1] += dy / SCROLL_STEP
+        x, y = int(self.scroll[0]), int(self.scroll[1])
+        self.scroll[0] -= x
+        self.scroll[1] -= y
+        if x or y:
+            self.mouse.scroll(x if MAC else -x, y)
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self.mouse.release(Button.left)
+
+
+def input_allowed():
+    """Разрешила ли macOS этой программе управлять мышью и клавиатурой."""
+    if not MAC:
+        return True
+    from ApplicationServices import AXIsProcessTrusted
+
+    return bool(AXIsProcessTrusted())
+
+
+def _jpeg(screen, quality):
+    image = screen.grab()
+    if image is None:
+        return None
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=quality)
+    return out.getvalue()
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, value):
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    _write_private(path, json.dumps(value, ensure_ascii=False).encode())
+
+
+def device_id(folder):
+    """Случайное имя этого устройства: по нему другой компьютер узнаёт, что оно уже подключалось."""
+    path = folder / "device"
+    if not path.exists():
+        folder.mkdir(mode=0o700, exist_ok=True)
+        _write_private(path, secrets.token_hex(16).encode())
+    return path.read_text()
+
+
+class Incoming:
+    """Принимает один файл частями и кладёт его в папку, не затирая то, что там уже есть."""
+
+    def __init__(self, folder, name, size):
+        if not 0 <= size <= FILE_LIMIT:
+            raise ValueError("файл слишком большой")
+        folder.mkdir(parents=True, exist_ok=True)
+        name = Path(str(name).replace("\\", "/")).name.strip().lstrip(".") or "файл"  # только имя: чужой путь не должен увести запись из папки
+        target, copy = folder / name, 2
+        while target.exists():
+            target = folder / f"{Path(name).stem} ({copy}){Path(name).suffix}"
+            copy += 1
+        self.target, self.left = target, size
+        self.part = target.with_name(target.name + ".part")
+        self.file = open(self.part, "wb")
+        if size == 0:
+            self._finish()
+
+    def feed(self, data):
+        """Дописывает часть; True — файл принят целиком."""
+        if len(data) > self.left:
+            raise ValueError("пришло больше, чем обещано")
+        self.file.write(data)
+        self.left -= len(data)
+        if self.left == 0:
+            self._finish()
+        return self.left == 0
+
+    def _finish(self):
+        self.file.close()
+        self.part.rename(self.target)
+
+    def cancel(self):
+        """Обрыв передачи: недокачанный файл не остаётся."""
+        self.file.close()
+        self.part.unlink(missing_ok=True)
+
+
+async def send_files(ws, paths):
+    """Отдаёт устройству файлы, скопированные на этом компьютере."""
+    try:
+        for path in map(Path, paths):
+            if not path.is_file():
+                continue
+            # shortcut: размер читается один раз; если файл в это время дописывают, приёмник получит обрезанную копию
+            left = path.stat().st_size
+            await ws.send(json.dumps({"file": {"name": path.name, "size": left}}))
+            with open(path, "rb") as file:
+                while left and (chunk := file.read(min(CHUNK, left))):
+                    left -= len(chunk)
+                    await ws.send(json.dumps({"data": base64.b64encode(chunk).decode()}))
+    except ConnectionClosed:
+        pass
+
+
+async def share_clipboard(seconds=1):
+    """Следит за буфером обмена компьютера и рассылает скопированное подключённым устройствам."""
+    while True:
+        await asyncio.sleep(seconds)
+        try:
+            state = clipboard.state()
+            if state == access.clip_state:
+                continue
+            access.clip_state = state
+            access.copied = [path for path in clipboard.files() if Path(path).is_file()]
+            if access.settings["view_only"]:
+                continue
+            await access.tell({"files": [Path(path).name for path in access.copied]})
+            text = None if access.copied else clipboard.text()
+            if text and len(text) <= CLIP_LIMIT:
+                await access.tell({"clip": text})
+        except Exception:  # буфер обмена не должен ронять приём подключений
+            traceback.print_exc()
+
+
+class Access:
+    """Настройки и доверенные устройства запущенного приёма подключений.
+
+    Наша защита поверх пароля: новое устройство входит, только когда хозяин нажмёт «Разрешить» —
+    в окне ZenTap на компьютере или на своём уже подключённом телефоне.
+    """
+
+    def __init__(self, folder=None, on_ask=None):
+        self.folder, self.on_ask = folder, on_ask
+        self.settings = {**DEFAULTS, **(load_json(folder / "settings.json", {}) if folder else {})}
+        self.devices = load_json(folder / "devices.json", {}) if folder else {}
+        self.connected, self.pending, self.loop = set(), {}, None
+        self.clip_state, self.copied = None, []  # последнее виденное состояние буфера обмена и скопированные файлы
+
+    async def tell(self, message):
+        for ws in list(self.connected):
+            try:
+                await ws.send(json.dumps(message))
+            except ConnectionClosed:
+                pass
+
+    async def allowed(self, ws, device, name, wait=60):
+        """Пускать ли устройство. Знакомое — сразу; новое при включённом подтверждении ждёт ответа хозяина."""
+        if device in self.devices or not self.settings["confirm"]:
+            if device and device not in self.devices:
+                self.remember(device, name)
+            return True
+        if not device:
+            return False
+        request = secrets.token_hex(4)
+        answer = self.pending[request] = asyncio.get_running_loop().create_future()
+        await ws.send('"wait"')
+        await self.tell({"ask": request, "name": name})
+        if self.on_ask:
+            self.on_ask(request, name)
+        try:
+            ok = await asyncio.wait_for(answer, wait)
+        except TimeoutError:
+            ok = False
+        del self.pending[request]
+        await self.tell({"ask": None})  # вопрос решён: остальные убирают его с экрана
+        if ok:
+            self.remember(device, name)
+        return ok
+
+    def remember(self, device, name):
+        self.devices[device] = name
+        if self.folder:
+            save_json(self.folder / "devices.json", self.devices)
+
+    def answer(self, request, ok):
+        future = self.pending.get(request)
+        if future and not future.done():
+            future.set_result(bool(ok))
+
+
+access = Access()
+
+
+async def _send_screen(ws, screen, control, ready, worker, quality):
+    """Следующий кадр уходит только после ответа телефона, поэтому задержка не копится."""
+    loop, last = asyncio.get_running_loop(), None
+    try:
+        while True:
+            cursor = control.cursor()
+            if cursor != last:
+                last = cursor
+                await ws.send(json.dumps(cursor))
+            if ready.is_set() and (frame := await loop.run_in_executor(worker, _jpeg, screen, quality)):
+                ready.clear()
+                await ws.send(frame)
+            await asyncio.sleep(1 / 30)
+    except ConnectionClosed:
+        pass
+    except Exception:
+        traceback.print_exc()
+        await ws.close(1011, "screen capture failed")
+
+
+SOUND = b"A"  # первый байт сообщения со звуком; кадр экрана (JPEG) начинается с 0xFF
+
+
+async def _send_sound(ws, screen):
+    """Пересылает звук компьютера, пока задачу не отменят."""
+    # shortcut: звук идёт без сжатия, около 3 Мбит/с — для домашней сети; для интернета понадобится кодек Opus
+    loop, queue = asyncio.get_running_loop(), asyncio.Queue(25)
+
+    def keep(data):  # устройство не успевает — кусок пропадает, зато звук не отстаёт от картинки
+        if not queue.full():
+            queue.put_nowait(data)
+
+    screen.on_audio = lambda data: loop.call_soon_threadsafe(keep, data)
+    try:
+        while True:
+            await ws.send(SOUND + await queue.get())
+    except ConnectionClosed:
+        pass
+    finally:
+        screen.on_audio = None
+
+
+async def client(ws):
+    print("Телефон подключился:", ws.remote_address[0])
+    loop = asyncio.get_running_loop()
+    # Один поток на подключение: захват экрана Windows привязан к потоку.
+    worker = ThreadPoolExecutor(1)
+    screen = sender = control = incoming = sending = sound = None
+    try:
+        headers = ws.request.headers
+        name = unquote(headers.get("X-Name", ""))[:40] or ws.remote_address[0]
+        if not await access.allowed(ws, headers.get("X-Device", "")[:64], name):
+            await ws.close(4003, "denied")
+            return
+        access.connected.add(ws)
+        width, quality = QUALITY[access.settings["quality"]]
+        view_only = access.settings["view_only"]
+        screen = await loop.run_in_executor(worker, Screen, width)
+        control = Input(screen.box, Mouse(), Keyboard())
+        if view_only:
+            await ws.send('"view-only"')
+        elif access.copied:
+            await ws.send(json.dumps({"files": [Path(path).name for path in access.copied]}))
+        if not view_only and not input_allowed():
+            # Без разрешения macOS молча выбрасывает нажатия; пусть телефон скажет об этом.
+            await ws.send('"no-input"')
+        ready = asyncio.Event()
+        ready.set()
+        sender = asyncio.create_task(_send_screen(ws, screen, control, ready, worker, quality))
+        async for message in ws:
+            command = json.loads(message)
+            if command["t"] == "ready":
+                ready.set()
+            elif command["t"] == "answer":
+                access.answer(command["id"], command["ok"])
+            elif command["t"] == "audio":  # слушать можно и в режиме «только просмотр»
+                if sound:
+                    sound.cancel()
+                    sound = None
+                if not hasattr(screen, "on_audio"):
+                    await ws.send('"no-audio"')  # shortcut: захват звука сделан только для Mac; для Windows нужен WASAPI loopback
+                elif command.get("on"):
+                    sound = asyncio.create_task(_send_sound(ws, screen))
+            elif view_only:
+                continue
+            elif command["t"] == "clip":
+                clipboard.write(str(command["s"])[:CLIP_LIMIT])
+                access.clip_state = clipboard.state()  # своё же изменение обратно не рассылаем
+            elif command["t"] == "file":
+                if incoming:
+                    incoming.cancel()
+                incoming = Incoming(SAVE, command["name"], int(command["size"]))
+            elif command["t"] == "data":
+                incoming.feed(base64.b64decode(command["d"]))
+            elif command["t"] == "fetch":
+                sending = asyncio.create_task(send_files(ws, access.copied))
+            else:
+                control.handle(command)
+            if incoming and incoming.left == 0:
+                await ws.send(json.dumps({"saved": incoming.target.name}))
+                incoming = None
+    except ConnectionClosed:
+        pass
+    finally:
+        access.connected.discard(ws)
+        if control:
+            control.release()
+        if incoming:
+            incoming.cancel()
+        for task in (sender, sending, sound):
+            if task:
+                task.cancel()
+        if screen:
+            worker.submit(screen.close)
+        worker.shutdown(wait=False)
+        print("Телефон отключился")
+
+
+def check_token(token, clock=time.monotonic):
+    """Проверка ключа при подключении. После 5 неверных попыток подряд вход закрывается:
+    сначала на 5 минут, затем вдвое дольше, но не больше часа. Верный вход всё обнуляет."""
+    # shortcut: пароль из 4 цифр при таком темпе перебирают в среднем за полтора месяца — годится для домашней сети, не для интернета
+    expected = f"Bearer {token}".encode()
+    failures, locked_until, pause = 0, 0, 300
+
+    def check(connection, request):
+        nonlocal failures, locked_until, pause
+        # shortcut: блокировка общая, поэтому чужой в сети может закрыть вход и хозяину; считать по адресам, если это станет мешать
+        if clock() < locked_until:
+            return connection.respond(HTTPStatus.TOO_MANY_REQUESTS, "too many attempts\n")
+        given = request.headers.get("Authorization", "").encode()
+        if not hmac.compare_digest(given, expected):
+            failures += 1
+            if failures >= 5:
+                failures, locked_until, pause = 0, clock() + pause, min(pause * 2, 3600)
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "unauthorized\n")
+        failures, pause = 0, 300
+
+    return check
+
+
+def new_password(folder, strong=False):
+    """Создаёт и сохраняет новый пароль: лёгкий — 4 цифры, сложный — 6 цифр."""
+    folder.mkdir(mode=0o700, exist_ok=True)
+    length = 6 if strong else 4
+    password = f"{secrets.randbelow(10**length):0{length}d}"
+    _write_private(folder / "password", password.encode())
+    return password
+
+
+def set_password(folder, text):
+    """Сохраняет пароль, придуманный хозяином: от 4 до 8 цифр. Иначе ValueError."""
+    digits = "".join(c for c in text if not c.isspace())
+    if not (digits.isdigit() and 4 <= len(digits) <= 8):
+        raise ValueError(text)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    _write_private(folder / "password", digits.encode())
+    return digits
+
+
+def show_password(password):
+    """Пароль так, как его удобно читать: «1234», «123 456»; пароли прежних версий — «ABCD-2345»."""
+    if password.isdigit():
+        return password if len(password) <= 4 else f"{password[:3]} {password[3:]}"
+    return "-".join(password[i:i + 4] for i in range(0, len(password), 4))
+
+
+def _write_private(path, data):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(data)
+
+
+def proof(password, fingerprint):
+    """Ключ доступа, который телефон считает из пароля.
+
+    Привязан к сертификату компьютера: подставной компьютер получит ключ, бесполезный
+    для настоящего, а подобрать по нему пароль мешает медленная функция.
+    """
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), fingerprint.encode(), 200_000).hex()
+
+
+def computer_id(address):
+    """ID компьютера — его адрес в сети, записанный коротким числом.
+
+    6 цифр для домашних сетей 192.168.x.x, 8 цифр для 10.x.x.x и 172.16–31.x.x;
+    для остальных адресов (например, VPN) — адрес целиком, 9–10 цифр.
+    """
+    a, b, c, d = ipaddress.IPv4Address(address).packed
+    if (a, b) == (192, 168):
+        return 100_000 + c * 256 + d
+    if a == 10:
+        return 10_000_000 + b * 65536 + c * 256 + d
+    if a == 172 and 16 <= b <= 31:
+        return 30_000_000 + (b - 16) * 65536 + c * 256 + d
+    return int(ipaddress.IPv4Address(address))
+
+
+def id_address(text):
+    """Адрес компьютера по его ID; ValueError, если это не ID."""
+    digits = "".join(c for c in text if c.isdigit())
+    number = int(digits or 0)
+    if len(digits) == 6 and 0 <= number - 100_000 < 65536:
+        return f"192.168.{(number - 100_000) >> 8}.{(number - 100_000) & 255}"
+    if len(digits) == 8 and 0 <= number - 10_000_000 < 2**24:
+        return str(ipaddress.IPv4Address((10 << 24) + number - 10_000_000))
+    if len(digits) == 8 and 0 <= number - 30_000_000 < 16 * 65536:
+        return str(ipaddress.IPv4Address((172 << 24) + (16 << 16) + number - 30_000_000))
+    if len(digits) in (9, 10) and number < 2**32:
+        return str(ipaddress.IPv4Address(number))
+    raise ValueError(text)
+
+
+def show_id(number):
+    """ID так, как его удобно читать: «123 456», «1234 5678» или «3 232 235 813»."""
+    text = str(number)
+    return {6: f"{text[:3]} {text[3:]}", 8: f"{text[:4]} {text[4:]}"}.get(len(text), f"{number:,}".replace(",", " "))
+
+
+def credentials(folder):
+    """Возвращает (ключ доступа, TLS, отпечаток сертификата, пароль); при первом запуске создаёт их."""
+    folder.mkdir(mode=0o700, exist_ok=True)
+    identity, password_file = folder / "identity.pem", folder / "password"
+    if not identity.exists():
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "ZenTap")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .sign(key, hashes.SHA256())
+        )
+        pem = serialization.Encoding.PEM
+        private = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        _write_private(identity, private + cert.public_bytes(pem))
+    if not password_file.exists():
+        new_password(folder)
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(identity)
+    cert = x509.load_pem_x509_certificate(identity.read_bytes())
+    fingerprint = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+    password = password_file.read_text()
+    return proof(password, fingerprint), tls, fingerprint, password
+
+
+def pick_address(candidates):
+    """Адрес в домашней сети из списка адресов компьютера; если такого нет — первый из списка."""
+    def home(address):
+        ip = ipaddress.ip_address(address)
+        # 198.18.x.x формально «частный», но это адреса VPN: по ним телефон компьютер не найдёт
+        return ip.is_private and not ip.is_loopback and not ip.is_link_local and ip not in ipaddress.ip_network("198.18.0.0/15")
+
+    return next((a for a in candidates if home(a)), candidates[0])
+
+
+def lan_address():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # пакеты не отправляются, только выбирается сетевой интерфейс
+        candidates = [s.getsockname()[0]]
+    # При включённом VPN выбранный интерфейс — туннель, поэтому добавляем остальные адреса компьютера
+    try:
+        if MAC:
+            lines = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout.splitlines()
+            candidates += [line.split()[1] for line in lines if line.strip().startswith("inet ")]
+        else:
+            candidates += socket.gethostbyname_ex(socket.gethostname())[2]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return pick_address(candidates)
+
+
+def ask_mac_permissions():
+    import Quartz
+    from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
+
+    missing = []
+    if not Quartz.CGRequestScreenCaptureAccess():
+        missing.append("Запись экрана")
+    if not AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True}):
+        missing.append("Универсальный доступ")
+    if missing:
+        print("\n⚠️  Системные настройки → Конфиденциальность и безопасность.")
+        print("   Включите приложение, из которого запущен ZenTap (обычно «Терминал»), в разделах:", ", ".join(missing))
+        print("   Затем полностью закройте его и запустите ZenTap снова.\n")
+
+
+async def main(on_ask=None):
+    global access
+    if MAC:
+        ask_mac_permissions()
+    access = Access(DATA, on_ask)
+    access.loop = asyncio.get_running_loop()
+    token, tls, fingerprint, password = credentials(DATA)
+    # shortcut: ID — это адрес в локальной сети, он меняется вместе с IP и не работает через интернет; для этого нужен свой сервер-посредник
+    address = sys.argv[1] if len(sys.argv) > 1 else lan_address()
+    number = show_id(computer_id(address))
+    link = f"zentap://{address}:{PORT}?" + urlencode({"name": socket.gethostname().removesuffix(".local"), "token": token, "fp": fingerprint})
+    async with serve(client, "0.0.0.0", PORT, ssl=tls, process_request=check_token(token), max_size=512 * 1024, compression=None):
+        sharing = asyncio.create_task(share_clipboard())  # ссылка хранится, иначе задачу соберёт сборщик мусора
+        code = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_L)
+        code.add_data(link)
+        code.print_ascii(invert=True)
+        print("Введите в ZenTap на iPhone (или наведите камеру на код):\n")
+        print(f"    ID:      {number}")
+        print(f"    Пароль:  {show_password(password)}\n")
+        print("Никому их не показывайте: они дают полный доступ к компьютеру.")
+        print("Остановить: Ctrl+C")
+        await asyncio.gather(sharing, asyncio.Future())
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

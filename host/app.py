@@ -1,0 +1,638 @@
+"""Приложение ZenTap для Mac и Windows: показывает ID и пароль этого компьютера
+и подключается к другим компьютерам. Запуск: python app.py"""
+import asyncio
+import io
+import json
+import math
+import os
+import plistlib
+import queue
+import socket
+import subprocess
+from pathlib import Path
+import sys
+import threading
+import tkinter as tk
+import traceback
+from tkinter import filedialog, messagebox
+
+from PIL import Image, ImageTk
+
+import viewer
+import zentap
+
+MAC = zentap.MAC
+ICONS = Path(__file__).parent / "icons"
+INK, SURFACE, RAISED, LINE = "#0A0B12", "#13151F", "#1E2130", "#2A2E42"
+TEXT, CARD = "#D7DBE6", 400  # CARD — ширина карточки
+ACCENT, HOVER, PRESSED, INDIGO, MUTED, WARN = "#5F62F0", "#7073F5", "#4B4ED0", "#7C7FFF", "#9BA3B7", "#FF9F0A"
+FONT = ".AppleSystemUIFont" if MAC else "Segoe UI"
+
+
+def run_host(port):
+    """Режим приёма подключений: отдельный процесс, потому что macOS требует главный поток и для окна, и для мыши."""
+    if MAC:  # иначе в Dock появляется вторая иконка ZenTap
+        import AppKit
+
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(AppKit.NSApplicationActivationPolicyProhibited)
+    zentap.DATA.mkdir(exist_ok=True)
+    # у оконного приложения нет консоли: всё, что пошло не так, остаётся в журнале
+    sys.stdout = sys.stderr = open(zentap.DATA / "host.log", "w", encoding="utf-8", buffering=1)
+    link = socket.create_connection(("127.0.0.1", port))  # связь с главным окном
+
+    def listen():
+        for line in link.makefile("r", encoding="utf-8"):
+            answer = json.loads(line)
+            zentap.access.loop.call_soon_threadsafe(zentap.access.answer, answer["answer"], answer["ok"])
+        os._exit(0)  # связь оборвалась — окна больше нет, даже если оно упало
+
+    threading.Thread(target=listen, daemon=True).start()
+    try:
+        asyncio.run(zentap.main(lambda request, name: link.sendall((json.dumps({"ask": request, "name": name}) + "\n").encode())))
+    except BaseException:
+        traceback.print_exc()
+        raise
+
+
+def start_host(port):
+    command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    return subprocess.Popen([*command, "--host", str(port)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def autostart(enable=None):
+    """Запуск ZenTap при входе в систему: без аргумента отвечает, включён ли он, иначе включает или выключает."""
+    command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    if MAC:
+        agent = Path.home() / "Library/LaunchAgents/com.akhatov.zentap.plist"
+        if enable is None:
+            return agent.exists()
+        if enable:
+            agent.parent.mkdir(parents=True, exist_ok=True)
+            agent.write_bytes(plistlib.dumps({"Label": "com.akhatov.zentap", "ProgramArguments": command, "RunAtLoad": True}))
+        else:
+            agent.unlink(missing_ok=True)
+        return enable
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_ALL_ACCESS) as key:
+        try:
+            if enable is None:
+                return bool(winreg.QueryValueEx(key, "ZenTap"))
+            if enable:
+                winreg.SetValueEx(key, "ZenTap", 0, winreg.REG_SZ, subprocess.list2cmdline(command))
+            else:
+                winreg.DeleteValue(key, "ZenTap")
+        except FileNotFoundError:
+            return False
+    return enable
+
+
+def rounded(canvas, x1, y1, x2, y2, radius, fill, outline=None, width=1, tags=()):
+    """Скруглённый прямоугольник из кругов и прямоугольников: их Tk сглаживает, а многоугольники — нет."""
+    if outline and outline != fill:  # обводка — та же фигура чуть крупнее, под заливкой
+        rounded(canvas, x1, y1, x2, y2, radius, outline, tags=tags)
+        x1, y1, x2, y2, radius = x1 + width, y1 + width, x2 - width, y2 - width, radius - width
+    d = 2 * radius
+    for x, y in ((x1, y1), (x2 - d, y1), (x1, y2 - d), (x2 - d, y2 - d)):
+        canvas.create_oval(x, y, x + d, y + d, fill=fill, outline="", tags=tags)
+    canvas.create_rectangle(x1 + radius, y1, x2 - radius, y2, fill=fill, outline="", tags=tags)
+    canvas.create_rectangle(x1, y1 + radius, x2, y2 - radius, fill=fill, outline="", tags=tags)
+
+
+class Panel(tk.Canvas):
+    """Скруглённая подложка, которая растёт по содержимому; содержимое кладут в .body."""
+
+    def __init__(self, parent, fill, radius, pad, outline, width=1):
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, height=1, width=width)
+        self.fill, self.radius, self.pad, self.outline, self.drawn = fill, radius, pad, outline, None
+        self.body = tk.Frame(self, bg=fill)
+        self.item = self.create_window(pad, pad, window=self.body, anchor="nw")
+        self.body.bind("<Configure>", self.fit)
+        self.bind("<Configure>", self.fit)
+
+    def fit(self, event=None):
+        width, height = self.winfo_width(), self.body.winfo_reqheight() + 2 * self.pad
+        if (width, height, self.outline) == self.drawn:
+            return
+        self.drawn = (width, height, self.outline)
+        self.itemconfigure(self.item, width=width - 2 * self.pad)
+        self.configure(height=height)
+        self.delete("back")
+        rounded(self, 0, 0, width, height, self.radius, self.fill, self.outline, tags="back")
+        self.tag_lower("back")
+
+    def outline_with(self, color):
+        self.outline = color
+        self.fit()
+
+
+class Button(tk.Canvas):
+    """Кнопка: работает от мыши и с клавиатуры (Tab, затем пробел или Enter). quiet — второстепенная."""
+
+    def __init__(self, parent, text, action, quiet=False, width=None):
+        self.height, self.colors = (34, (RAISED, LINE, SURFACE)) if quiet else (46, (ACCENT, HOVER, PRESSED))
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, height=self.height, cursor="hand2", takefocus=1)
+        if width:
+            self.configure(width=width)
+        self.text, self.action, self.quiet, self.color = text, action, quiet, self.colors[0]
+        for event, index in (("<Enter>", 1), ("<Leave>", 0), ("<ButtonPress-1>", 2)):
+            self.bind(event, lambda e, index=index: self.paint(self.colors[index]))
+        self.bind("<ButtonRelease-1>", lambda e: (self.paint(self.colors[1]), action()))
+        for key in ("<Return>", "<space>"):
+            self.bind(key, lambda e: action())
+        for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(event, lambda e: self.after_idle(self.paint))
+
+    def paint(self, color=None):
+        if not self.winfo_exists():
+            return
+        self.color = color or self.color
+        self.delete("all")
+        focused = self.focus_get() is self
+        rounded(self, 0, 0, self.winfo_width(), self.height, self.height * 0.3, self.color, "white" if focused else LINE if self.quiet else None, 2 if focused else 1)
+        font = (FONT, 13) if self.quiet else (FONT, 14, "bold")
+        self.create_text(self.winfo_width() / 2, self.height / 2, text=self.text, fill="white", font=font)
+
+    def label(self, text):
+        self.text = text
+        self.paint()
+
+
+class Switch(tk.Canvas):
+    """Переключатель из нескольких положений; changed(номер) вызывается при смене. Клавиши: Tab, затем стрелки."""
+
+    def __init__(self, parent, labels, selected, changed, segment=96):
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, width=segment * len(labels) + 4, height=32, cursor="hand2", takefocus=1)
+        self.labels, self.selected, self.changed, self.segment = labels, selected, changed, segment
+        self.bind("<Button-1>", lambda e: self.choose(min(len(labels) - 1, max(0, (e.x - 2) // segment))))
+        self.bind("<Left>", lambda e: self.choose(max(0, self.selected - 1)))
+        self.bind("<Right>", lambda e: self.choose(min(len(labels) - 1, self.selected + 1)))
+        for event in ("<FocusIn>", "<FocusOut>"):
+            self.bind(event, lambda e: self.after_idle(self.paint))
+        self.paint()
+
+    def choose(self, index):
+        if index != self.selected:
+            self.selected = index
+            self.paint()
+            self.changed(index)
+
+    def paint(self):
+        if not self.winfo_exists():
+            return
+        self.delete("all")
+        step = self.segment
+        rounded(self, 0, 0, step * len(self.labels) + 4, 32, 10, RAISED, "white" if self.focus_get() is self else LINE)
+        rounded(self, 3 + step * self.selected, 3, 1 + step * (self.selected + 1), 29, 8, ACCENT)
+        for index, label in enumerate(self.labels):
+            active = index == self.selected
+            self.create_text(2 + step * (index + 0.5), 16, text=label, fill="white" if active else MUTED, font=(FONT, 12, "bold" if active else "normal"))
+
+
+def logo(parent, size):
+    """Знак ZenTap. На Mac рисуется линиями и остаётся чётким на Retina; Windows линии не сглаживает, там картинка."""
+    if not MAC:
+        label = tk.Label(parent, bg=parent["bg"])
+        label.image = ImageTk.PhotoImage(Image.open(ICONS / "logo.png").resize((size, size), Image.LANCZOS))  # ссылка хранится, иначе Tk сотрёт картинку
+        label.configure(image=label.image)
+        return label
+    canvas = tk.Canvas(parent, width=size, height=size, bg=parent["bg"], highlightthickness=0)
+    center, radius, width = size / 2, size * 0.41, size * 0.118
+    indigo, mint = (124, 127, 255), (94, 230, 192)
+
+    def color(angle):  # тот же переход, что на иконке: индиго справа сверху, мятный слева снизу
+        x, y = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        t = min(1, max(0, (y * math.cos(math.radians(35)) - x * math.sin(math.radians(35))) / 2 + 0.5))
+        return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(indigo, mint))
+
+    box = (center - radius, center - radius, center + radius, center + radius)
+    for angle in range(-20, 285, 2):  # углы по часовой стрелке от «3 часов», как в make_icon.py
+        canvas.create_arc(*box, start=-angle, extent=-3, style="arc", width=width, outline=color(angle))
+    for angle in (-20, 285):
+        x, y = center + radius * math.cos(math.radians(angle)), center + radius * math.sin(math.radians(angle))
+        canvas.create_oval(x - width / 2, y - width / 2, x + width / 2, y + width / 2, fill=color(angle), outline="")
+    dot = size * 0.095
+    canvas.create_oval(center - dot, center - dot, center + dot, center + dot, fill="white", outline="")
+    return canvas
+
+
+class Main(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("ZenTap")
+        self.configure(bg=INK, padx=28, pady=24)
+        self.session = None
+        if not MAC:  # на Mac значок берётся из самого приложения
+            self.icon = ImageTk.PhotoImage(Image.open(ICONS / "window.png"))
+            self.iconphoto(True, self.icon)
+
+        header = tk.Frame(self, bg=INK)
+        header.grid(row=0, column=0, columnspan=2, pady=(0, 20))
+        logo(header, 60).pack(side="left", padx=(0, 16))
+        tk.Label(header, text="ZenTap", bg=INK, fg="white", font=(FONT, 28, "bold")).pack(anchor="w")
+        tk.Label(header, text="Ваш компьютер — под рукой", bg=INK, fg=MUTED, font=(FONT, 13)).pack(anchor="w")
+        Button(self, "Настройки", lambda: Settings(self), quiet=True, width=112).grid(row=0, column=1, sticky="ne")
+        left, right = tk.Frame(self, bg=INK), tk.Frame(self, bg=INK)
+        left.grid(row=1, column=0, sticky="n", padx=(0, 16))
+        right.grid(row=1, column=1, sticky="n")
+
+        _, _, _, password = zentap.credentials(zentap.DATA)
+        number = zentap.show_id(zentap.computer_id(zentap.lan_address()))
+        mine = self._card(left, "Этот компьютер")
+        self._value(mine, "ID", number)
+        self.password_field = self._value(mine, "Пароль", zentap.show_password(password))
+        choice = tk.Frame(mine, bg=SURFACE)
+        choice.pack(fill="x", pady=(10, 0))
+        tk.Label(choice, text="Длина пароля", bg=SURFACE, fg=MUTED, font=(FONT, 13)).pack(side="left")
+        Switch(choice, ("4 цифры", "6 цифр"), 0 if len(password) == 4 else 1, lambda strong: self.show_password(zentap.new_password(zentap.DATA, strong))).pack(side="right")
+        self._note(mine, "Никому их не показывайте: они дают полный доступ к этому компьютеру. Смена длины создаёт новый пароль и отключает все устройства.").pack(anchor="w", pady=(10, 0))
+        self.warning = self._note(mine, "", WARN)
+        self.warning.configure(cursor="hand2", font=(FONT, 12, "bold"))
+        self.warning.bind("<Button-1>", lambda event: self._open_settings())
+
+        self._steps(self._card(left, "Как подключиться сюда"), (
+            "Откройте ZenTap на iPhone или на втором компьютере.",
+            "Введите там ID и пароль, показанные выше.",
+            "Оба устройства должны быть в одной сети Wi-Fi.",
+        ))
+
+        other = self._card(right, "Управлять другим компьютером")
+        self.id_entry = self._entry(other, "ID")
+        self.password_entry = self._entry(other, "Пароль")
+        self.id_entry.bind("<Return>", lambda event: self.password_entry.focus_set())
+        self.password_entry.bind("<Return>", lambda event: self.connect())
+        self.connect_button = Button(other, "Подключиться", self.connect)
+        self.connect_button.pack(fill="x", pady=(16, 0))
+        self.status = self._note(other, "", WARN)
+        self.recent_box = tk.Frame(other, bg=SURFACE)
+        self.recent_box.pack(fill="x")
+        self._show_recent()
+
+        key = "⌘" if MAC else "Ctrl+"
+        self._steps(self._card(right, "В окне управления"), (
+            "Мышь, прокрутка и клавиатура работают как на своём компьютере.",
+            f"{key}C, {key}V, {key}X, {key}Z и {key}A выполняются на том компьютере.",
+            "Чтобы отключиться, закройте окно.",
+        ))
+
+        # Через эту связь приём подключений спрашивает, пускать ли новое устройство
+        self.control, self.link, self.asks = socket.create_server(("127.0.0.1", 0)), None, queue.SimpleQueue()
+        threading.Thread(target=self._listen, daemon=True).start()
+        self.host = start_host(self.control.getsockname()[1])
+        self.protocol("WM_DELETE_WINDOW", self.quit_app)
+        self._watch()
+        self.update()  # размер окна считается по содержимому, и только потом закрепляется
+        self.resizable(False, False)
+
+    def _card(self, parent, title):
+        panel = Panel(parent, SURFACE, 18, 20, LINE, width=CARD)
+        panel.pack(pady=(0, 16))
+        tk.Label(panel.body, text=title.upper(), bg=SURFACE, fg=MUTED, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
+        return panel.body
+
+    def _value(self, parent, title, value):
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=1)
+        tk.Label(row, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 14), width=8, anchor="w").pack(side="left")
+        field = tk.Entry(row, font=(FONT, 24, "bold"), width=14, relief="flat", bd=0, readonlybackground=SURFACE, fg="white", highlightthickness=0)
+        field.insert(0, value)
+        field.configure(state="readonly")  # поле, а не надпись, чтобы значение можно было выделить и скопировать
+        field.pack(side="left")
+        return field
+
+    def _entry(self, parent, title):
+        tk.Label(parent, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 13)).pack(anchor="w", pady=(8, 4))
+        panel = Panel(parent, RAISED, 12, 11, LINE)
+        panel.pack(fill="x")
+        entry = tk.Entry(panel.body, font=(FONT, 17), bg=RAISED, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
+        entry.pack(fill="x")
+        entry.bind("<FocusIn>", lambda event: panel.outline_with(INDIGO), add=True)
+        entry.bind("<FocusOut>", lambda event: panel.outline_with(LINE), add=True)
+        return entry
+
+    def _listen(self):
+        while True:  # после каждого перезапуска приём подключений связывается заново
+            self.link, _ = self.control.accept()
+            for line in self.link.makefile("r", encoding="utf-8"):
+                self.asks.put(json.loads(line))
+
+    def show_password(self, password):
+        """Показывает новый пароль и перезапускает приём подключений, чтобы он начал действовать."""
+        self.password_field.configure(state="normal")
+        self.password_field.delete(0, "end")
+        self.password_field.insert(0, zentap.show_password(password))
+        self.password_field.configure(state="readonly")
+        self.restart_host()
+
+    def restart_host(self):
+        # Приём подключений читает пароль и настройки при запуске
+        self.host.terminate()
+        self.host.wait(5)
+        self.host = start_host(self.control.getsockname()[1])
+
+    def _show_recent(self):
+        for row in self.recent_box.winfo_children():
+            row.destroy()
+        recent = zentap.load_json(zentap.DATA / "recent.json", [])
+        if recent:
+            tk.Label(self.recent_box, text="Недавние", bg=SURFACE, fg=MUTED, font=(FONT, 12)).pack(side="left", pady=(12, 0))
+        for entry in recent[:3]:
+            Button(self.recent_box, entry["id"], lambda entry=entry: self.connect(entry["id"], entry["token"]), quiet=True, width=9 * len(entry["id"]) + 24).pack(side="right", padx=(6, 0), pady=(12, 0))
+
+    def _remember(self, session, keep=True):
+        """Кладёт компьютер в начало списка недавних (или убирает, если ключ больше не подходит)."""
+        shown = zentap.show_id(zentap.computer_id(session.address))
+        recent = [e for e in zentap.load_json(zentap.DATA / "recent.json", []) if e["id"] != shown]
+        # shortcut: рядом с ID хранится ключ входа (не пароль), файл доступен только владельцу; перенести в системную связку ключей, если компьютером пользуются несколько человек
+        zentap.save_json(zentap.DATA / "recent.json", ([{"id": shown, "token": session.token}] if keep else []) + recent[:4])
+        self._show_recent()
+
+    def _note(self, parent, text, color=MUTED):
+        return tk.Label(parent, text=text, bg=SURFACE, fg=color, font=(FONT, 12), justify="left", anchor="w", wraplength=CARD - 44)
+
+    def _steps(self, parent, lines):
+        for number, line in enumerate(lines, 1):
+            row = tk.Frame(parent, bg=SURFACE)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=number, bg=SURFACE, fg=INDIGO, font=(FONT, 13, "bold"), width=2, anchor="w").pack(side="left", anchor="n")
+            tk.Label(row, text=line, bg=SURFACE, fg=TEXT, font=(FONT, 13), justify="left", anchor="w", wraplength=CARD - 76).pack(side="left")
+
+    def _say(self, text, color=WARN):
+        """Сообщение под кнопкой; пустое — строка убирается и не оставляет дыры."""
+        self.status.configure(text=text, fg=color)
+        self.status.pack(anchor="w", pady=(10, 0)) if text else self.status.pack_forget()
+
+    def _watch(self):
+        """Следит за разрешениями macOS и за тем, жив ли приём подключений."""
+        while not self.asks.empty():
+            ask = self.asks.get()
+            self.lift()
+            self.focus_force()
+            ok = messagebox.askyesno("ZenTap", f"«{ask['name']}» хочет управлять этим компьютером.\n\nРазрешить?", parent=self)
+            if self.link:
+                self.link.sendall((json.dumps({"answer": ask["ask"], "ok": ok}) + "\n").encode())
+        problems = []
+        if self.host.poll() is not None:
+            problems.append("Приём подключений не запустился: возможно, ZenTap уже открыт.")
+        elif MAC:
+            import Quartz
+
+            missing = [name for name, ok in (
+                ("«Универсальный доступ»", zentap.input_allowed()),
+                ("«Запись экрана»", Quartz.CGPreflightScreenCaptureAccess()),
+            ) if not ok]
+            if missing:
+                problems.append(f"Разрешите ZenTap {' и '.join(missing)} в Системных настройках, затем перезапустите его. Нажмите, чтобы открыть настройки.")
+        if problems:
+            self.warning.configure(text="\n".join(problems))
+            self.warning.pack(anchor="w", pady=(10, 0))
+        else:
+            self.warning.pack_forget()
+        self.after(500, self._watch)
+
+    def _open_settings(self):
+        if MAC:
+            subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
+
+    def connect(self, computer_id=None, token=None):
+        if self.session:
+            return
+        try:
+            self.session = viewer.Session(computer_id or self.id_entry.get(), self.password_entry.get(), token)
+        except ValueError:
+            self._say("Проверьте ID: это число из окна ZenTap на другом компьютере.")
+            return
+        self._say("")
+        self.connect_button.label("Подключаюсь…")
+        self.session.start()
+        self._wait_for_session()
+
+    def _wait_for_session(self):
+        session = self.session
+        if session.connected:
+            self.session = None
+            self.connect_button.label("Подключиться")
+            self._say("")
+            self._remember(session)
+            Viewer(self, session)
+        elif not session.is_alive():
+            self.session = None
+            self.connect_button.label("Подключиться")
+            if session.refused and not session.password:  # входили сохранённым ключом, а пароль там сменили
+                self._remember(session, keep=False)
+                self._say("Пароль на том компьютере сменился. Введите ID и новый пароль.")
+            else:
+                self._say(session.error)
+        else:
+            if session.waiting:
+                self.connect_button.label("Ждём разрешения…")
+                self._say("Подтвердите подключение на том компьютере или на телефоне его хозяина.", MUTED)
+            self.after(100, self._wait_for_session)
+
+    def quit_app(self):
+        self.host.terminate()
+        self.destroy()
+
+
+class Settings(tk.Toplevel):
+    """Настройки этого компьютера. Каждая смена сохраняется сразу и перезапускает приём подключений."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main, self.values = main, zentap.Access(zentap.DATA).settings
+        self.title("Настройки ZenTap")
+        self.configure(bg=INK, padx=28, pady=24)
+        self.transient(main)
+
+        card = main._card(self, "Этот компьютер")
+        self._row(card, "Автозапуск при входе", ("Выкл", "Вкл"), autostart(), lambda i: autostart(bool(i)))
+        levels = list(zentap.QUALITY)
+        self._row(card, "Картинка", ("Лёгкая", "Обычная", "Чёткая"), levels.index(self.values["quality"]), lambda i: self._set("quality", levels[i]), segment=84)
+        self._row(card, "Только просмотр", ("Выкл", "Вкл"), self.values["view_only"], lambda i: self._set("view_only", bool(i)))
+        main._note(card, "Экран видно, но мышь и клавиатура этого компьютера не слушаются.").pack(anchor="w", pady=(4, 0))
+        self._row(card, "Спрашивать разрешение", ("Выкл", "Вкл"), self.values["confirm"], lambda i: self._set("confirm", bool(i)))
+        devices = zentap.load_json(zentap.DATA / "devices.json", {})
+        main._note(card, "Новое устройство войдёт, только когда вы нажмёте «Разрешить» в ZenTap на этом компьютере или на своём iPhone — даже если пароль верный. Знакомые устройства входят сразу: " + (", ".join(devices.values()) or "пока ни одного") + ".").pack(anchor="w", pady=(4, 0))
+        if devices:
+            Button(card, "Забыть все устройства", self._forget, quiet=True).pack(fill="x", pady=(10, 0))
+
+        own = main._card(self, "Свой пароль")
+        self.password = main._entry(own, "От 4 до 8 цифр")
+        self.password.bind("<Return>", lambda event: self._save_password())
+        Button(own, "Сохранить пароль", self._save_password, quiet=True).pack(fill="x", pady=(12, 0))
+        self.problem = main._note(own, "", WARN)
+
+        tk.Label(self, text="Смена настроек отключает подключённые устройства: им нужно войти снова.", bg=INK, fg=MUTED, font=(FONT, 12), wraplength=CARD).pack()
+        self.update()  # размер окна считается по содержимому, и только потом закрепляется
+        self.resizable(False, False)
+
+    def _row(self, parent, title, labels, selected, changed, segment=64):
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=(10, 0))
+        tk.Label(row, text=title, bg=SURFACE, fg=TEXT, font=(FONT, 13)).pack(side="left")
+        Switch(row, labels, int(selected), changed, segment).pack(side="right")
+
+    def _set(self, name, value):
+        self.values[name] = value
+        zentap.save_json(zentap.DATA / "settings.json", self.values)
+        self.main.restart_host()
+
+    def _forget(self):
+        zentap.save_json(zentap.DATA / "devices.json", {})
+        self.main.restart_host()
+        self.destroy()
+
+    def _save_password(self):
+        try:
+            self.main.show_password(zentap.set_password(zentap.DATA, self.password.get()))
+        except ValueError:
+            self.problem.configure(text="Пароль — от 4 до 8 цифр, без букв.")
+            self.problem.pack(anchor="w", pady=(8, 0))
+        else:
+            self.destroy()
+
+
+class Viewer(tk.Toplevel):
+    """Окно с экраном другого компьютера: мышь и клавиатура в нём управляют тем компьютером."""
+
+    def __init__(self, master, session):
+        super().__init__(master)
+        self.session = session
+        self.title(f"ZenTap — {session.address}")
+        self.geometry("1100x720")
+        self.configure(bg=INK)
+        bar = tk.Frame(self, bg=SURFACE, padx=10, pady=8)
+        bar.pack(fill="x")
+        Button(bar, "Отправить файл", self._send_file, quiet=True, width=156).pack(side="left")
+        self.fetch = Button(bar, "Забрать файл", self._fetch, quiet=True, width=144)
+        self.fetch.pack(side="left", padx=8)
+        self.sound = Button(bar, "Звук: выкл", self._sound, quiet=True, width=112)
+        self.sound.pack(side="left", padx=(0, 8))
+        self.note = tk.Label(bar, bg=SURFACE, fg=MUTED, font=(FONT, 12), anchor="w")
+        self.note.pack(side="left", fill="x", expand=True)
+        self.clip_seen = self._clipboard()  # то, что уже лежало в буфере, тому компьютеру не отправляем
+        self.ticks = 0
+        self.canvas = tk.Canvas(self, bg=INK, highlightthickness=0, cursor="arrow")
+        self.canvas.pack(fill="both", expand=True)
+        self.picture = self.canvas.create_image(0, 0, anchor="nw")
+        self.box = None  # где на холсте лежит картинка: x, y, ширина, высота
+        self.last = None
+
+        right = "<Button-2>" if MAC else "<Button-3>"
+        self.canvas.bind("<Motion>", self._move)
+        self.canvas.bind("<B1-Motion>", self._move)
+        self.canvas.bind("<ButtonPress-1>", lambda e: (self._move(e), session.send({"t": "down"})))
+        # Двойной клик отдельной командой: macOS ждёт в событии номер клика
+        self.canvas.bind("<Double-ButtonPress-1>", lambda e: session.send({"t": "click", "b": "left", "n": 2}))
+        self.canvas.bind("<ButtonRelease-1>", lambda e: session.send({"t": "up"}))
+        self.canvas.bind(right, lambda e: (self._move(e), session.send({"t": "click", "b": "right"})))
+        self.canvas.bind("<MouseWheel>", self._scroll)
+        self.bind("<Key>", self._key)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.focus_force()
+        self._tick()
+
+    def _tick(self):
+        session = self.session
+        if session.frame:
+            data, session.frame = session.frame, None
+            self.last = Image.open(io.BytesIO(data))
+            self.last.load()
+        if self.last:
+            width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+            scale = min(width / self.last.width, height / self.last.height)
+            size = (max(1, int(self.last.width * scale)), max(1, int(self.last.height * scale)))
+            box = ((width - size[0]) // 2, (height - size[1]) // 2, *size)
+            if box != self.box or data_changed(self, session):
+                self.box = box
+                self.photo = ImageTk.PhotoImage(self.last.resize(size, Image.BILINEAR))  # ссылка хранится, иначе Tk сотрёт картинку
+                self.canvas.itemconfigure(self.picture, image=self.photo)
+                self.canvas.coords(self.picture, box[0], box[1])
+        if session.input_blocked:
+            self.title(f"ZenTap — {session.address} — тот компьютер не выполняет нажатия: ему нужен «Универсальный доступ»")
+        if session.view_only:
+            self.title(f"ZenTap — {session.address} — только просмотр")
+        self._share_clipboard()
+        label = "Звук: вкл" if session.listening else "Звук: выкл"
+        if self.sound.text != label:
+            self.sound.text = label
+            self.sound.paint()
+        hint = "Буфер обмена общий: скопируйте текст на одном компьютере и вставьте на другом."
+        if session.remote_files and not session.note:
+            hint = "На том компьютере скопирован файл «" + session.remote_files[0] + "» — его можно забрать."
+        self.note.configure(text=session.note or hint)
+        if session.ask:  # тот компьютер спрашивает уже подключённые устройства, пускать ли новое
+            session.answer(messagebox.askyesno("ZenTap", f"«{session.ask[1]}» хочет управлять тем компьютером.\n\nРазрешить?", parent=self))
+        if session.is_alive():
+            self.after(15, self._tick)
+        else:
+            messagebox.showinfo("ZenTap", session.error, parent=self)
+            self.destroy()
+
+    def _clipboard(self):
+        try:
+            return self.clipboard_get()
+        except tk.TclError:  # буфер пуст или в нём не текст
+            return None
+
+    def _share_clipboard(self):
+        session = self.session
+        if session.clip is not None:  # скопировано там — кладём себе
+            self.clip_seen, session.clip = session.clip, None
+            self.clipboard_clear()
+            self.clipboard_append(self.clip_seen)
+        self.ticks += 1
+        if self.ticks % 40 == 0 and not session.view_only:  # раз в полсекунды: скопировано здесь — отправляем туда
+            text = self._clipboard()
+            if text and text != self.clip_seen and len(text) <= zentap.CLIP_LIMIT:
+                self.clip_seen = text
+                session.send({"t": "clip", "s": text})
+
+    def _sound(self):
+        self.session.listen(not self.session.listening)
+
+    def _send_file(self):
+        path = filedialog.askopenfilename(parent=self, title="Отправить файл на тот компьютер")
+        if path:
+            self.session.upload(path)
+
+    def _fetch(self):
+        if self.session.remote_files:
+            self.session.note = ""
+            self.session.send({"t": "fetch"})
+        else:
+            self.session.note = "Сначала скопируйте файл на том компьютере: выделите его и нажмите " + ("⌘C." if MAC else "Ctrl+C.")
+
+    def _move(self, event):
+        if self.box:
+            x, y, width, height = self.box
+            self.session.send({"t": "pos", "x": (event.x - x) / width, "y": (event.y - y) / height})
+
+    def _scroll(self, event):
+        # Mac присылает мелкие шаги, Windows — кратные 120
+        self.session.send({"t": "scroll", "dx": 0, "dy": event.delta * 10 if MAC else event.delta / 4})
+
+    def _key(self, event):
+        command = viewer.key_command(event.keysym, event.char, event.state, event.keycode)
+        if command:
+            self.session.send(command)
+
+    def _close(self):
+        self.session.close()
+        self.destroy()
+
+
+def data_changed(window, session):
+    """Нужно ли перерисовать: пришёл новый кадр с прошлого раза."""
+    changed = window.last is not getattr(window, "_drawn", None)
+    window._drawn = window.last
+    return changed
+
+
+if __name__ == "__main__":
+    if "--host" in sys.argv:
+        port = int(sys.argv.pop(sys.argv.index("--host") + 1))
+        sys.argv.remove("--host")
+        run_host(port)
+    else:
+        Main().mainloop()

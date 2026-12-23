@@ -1,0 +1,35 @@
+# Собирает ZenTap для Windows: проверки, ZenTap.exe и установщик ZenTap-Setup.exe
+name: Windows
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: host
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Tests
+        run: python -m unittest
+      - name: Clipboard on Windows
+        run: python -c "import clipboard; clipboard.write('zentap-check'); assert clipboard.text() == 'zentap-check', clipboard.text(); print('files:', clipboard.files(), 'state:', clipboard.state())"
+      - name: Screen capture on Windows
+        run: python -c "import screen_mss; s = screen_mss.Screen(800); i = s.grab(); print(s.box, i.size if i else None); s.close()"
+      - name: Build exe
+        run: pyinstaller --noconfirm --onefile --windowed --name ZenTap --icon icons\ZenTap.ico --add-data icons:icons --log-level WARN app.py
+      - name: Build installer
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer.iss'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZenTap-Windows
+          path: |
+            host/dist/ZenTap.exe
+            host/dist/ZenTap-Setup.exe

@@ -1,0 +1,220 @@
+"""Подключение к другому компьютеру с ZenTap: принимает кадры, отправляет команды."""
+import asyncio
+import base64
+import hashlib
+import ipaddress
+import json
+import socket
+import ssl
+import sys
+import threading
+from pathlib import Path
+from urllib.parse import quote
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+import sound
+import zentap
+
+
+address_of = zentap.id_address
+
+
+# Клавиши без буквы: название в Tk -> команда компьютеру
+SPECIAL_KEYS = {
+    "Return": "enter", "KP_Enter": "enter", "BackSpace": "backspace", "Tab": "tab", "Escape": "esc",
+    "Up": "up", "Down": "down", "Left": "left", "Right": "right",
+    "Delete": "delete", "Home": "home", "End": "end", "Prior": "pageup", "Next": "pagedown",
+}
+SHORTCUTS = {"c": "copy", "v": "paste", "x": "cut", "z": "undo", "a": "all"}
+# То же при русской раскладке, где название клавиши уже не латинская буква
+_WINDOWS_CODES = {67: "c", 86: "v", 88: "x", 90: "z", 65: "a"}
+_CYRILLIC = {"Cyrillic_es": "c", "Cyrillic_em": "v", "Cyrillic_che": "x", "Cyrillic_ya": "z", "Cyrillic_ef": "a"}
+
+
+def key_command(keysym, char, state, keycode, mac=sys.platform == "darwin"):
+    """Переводит нажатие клавиши в окне управления в команду; None — отправлять нечего.
+
+    ⌘C на Mac и Ctrl+C на Windows превращаются в «копировать», и удалённый компьютер
+    нажимает своё сочетание — так привычные клавиши работают между разными системами.
+    """
+    # shortcut: остальные сочетания (Alt+Tab, ⌘Q, F-клавиши) не передаются; когда понадобятся — передавать нажатие и отпускание каждой клавиши
+    if state & (0x8 if mac else 0x4):
+        letter = keysym.lower() if len(keysym) == 1 else _CYRILLIC.get(keysym) or (None if mac else _WINDOWS_CODES.get(keycode))
+        name = SHORTCUTS.get(letter)
+        return {"t": "key", "k": name} if name else None
+    if keysym in SPECIAL_KEYS:
+        return {"t": "key", "k": SPECIAL_KEYS[keysym]}
+    if char and char.isprintable():
+        return {"t": "text", "s": char}
+    return None
+
+
+class Session(threading.Thread):
+    """Связь с удалённым компьютером в отдельном потоке.
+
+    frame — последний кадр (JPEG) или None; после завершения error — причина словами.
+    Войти можно паролем или ключом token, сохранённым с прошлого раза.
+    """
+
+    def __init__(self, computer_id, password="", token=None, folder=zentap.DATA):
+        super().__init__(daemon=True)
+        self.address = address_of(computer_id)
+        self.password = "".join(c for c in password.upper() if c.isalnum())
+        self.token, self.folder = token, folder
+        self.frame = self.error = self.ask = self._ws = self._loop = None
+        self.connected = self.waiting = self.input_blocked = self.view_only = self.refused = False
+        self.clip = None  # текст, скопированный на том компьютере и ещё не положенный в наш буфер обмена
+        self.remote_files = []  # имена файлов, скопированных на том компьютере
+        self.note = ""  # что происходит с файлами, словами для человека
+        self._player = None  # есть — звук того компьютера играет здесь
+        self._incoming = None
+
+    def run(self):
+        try:
+            asyncio.run(self._run())
+            self.error = "Соединение закрыто."
+        except InvalidStatus as refused:
+            self.refused = refused.response.status_code == 401
+            self.error = {
+                401: "Неверный пароль.",
+                429: "Слишком много неверных попыток. Тот компьютер закрыл вход на 5 минут.",
+            }.get(refused.response.status_code, "Компьютер отклонил подключение.")
+        except PermissionError:
+            self.error = "Подключение не разрешили на том компьютере."
+        except ConnectionClosed as closed:
+            failed = closed.rcvd and closed.rcvd.code == 1011
+            self.error = "Тот компьютер не смог показать экран. Возможно, он спит или заблокирован, либо ZenTap на нём не разрешена «Запись экрана»." if failed else "Связь оборвалась."
+        except ssl.SSLError:
+            self.error = "Ответил другой компьютер, не тот, чей это ID. Подключение отменено."
+        except (OSError, TimeoutError):
+            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети."
+        except Exception as error:  # поток не должен умирать молча
+            self.error = f"Соединение прервано: {error}"
+        if self._incoming:
+            self._incoming.cancel()
+        if self._player:
+            self._player.close()
+            self._player = None
+
+    async def _run(self):
+        self._loop = asyncio.get_running_loop()
+        target = (self.address, zentap.PORT)
+        pem = await self._loop.run_in_executor(None, lambda: ssl.get_server_certificate(target, timeout=6))
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+        # Доверяем только этому сертификату, поэтому ключ из пароля не уйдёт подставному компьютеру.
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False
+        tls.verify_flags &= ~ssl.VERIFY_X509_STRICT  # сертификат самоподписанный
+        tls.load_verify_locations(cadata=pem)
+        self.token = self.token or zentap.proof(self.password, fingerprint)
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "X-Device": zentap.device_id(self.folder),
+            "X-Name": quote(socket.gethostname().removesuffix(".local")),
+        }
+        url = f"wss://{self.address}:{zentap.PORT}"
+        async with connect(url, ssl=tls, additional_headers=headers, max_size=None, compression=None, open_timeout=8) as ws:
+            self._ws = ws
+            async for message in ws:
+                if isinstance(message, bytes) and message[:1] == zentap.SOUND:
+                    if self._player:
+                        self._player.play(message[1:])
+                elif isinstance(message, bytes):
+                    self.frame, self.connected, self.waiting = message, True, False
+                    await ws.send('{"t":"ready"}')
+                elif message == '"wait"':
+                    self.waiting = True
+                elif message == '"no-input"':
+                    self.input_blocked = True
+                elif message == '"view-only"':
+                    self.view_only = True
+                elif message == '"no-audio"':
+                    self.listen(False)
+                    self.note = "Тот компьютер пока не умеет передавать звук."
+                elif message.startswith("{"):
+                    self._hear(json.loads(message))
+            if ws.close_code == 4003:
+                raise PermissionError
+
+    def _hear(self, message):
+        if "ask" in message:
+            self.ask = (message["ask"], message.get("name", "")) if message["ask"] else None
+        elif "clip" in message:
+            self.clip = message["clip"]
+        elif "files" in message:
+            self.remote_files = message["files"]
+        elif "saved" in message:
+            self.note = f"«{message['saved']}» сохранён на том компьютере: Загрузки → ZenTap"
+        elif "file" in message:
+            if self._incoming:
+                self._incoming.cancel()
+            self._incoming = zentap.Incoming(zentap.SAVE, message["file"]["name"], int(message["file"]["size"]))
+            self.note = f"Получаю «{self._incoming.target.name}»…"
+        elif "data" in message and self._incoming:
+            self._incoming.feed(base64.b64decode(message["data"]))
+        if self._incoming and self._incoming.left == 0:
+            self.note = f"«{self._incoming.target.name}» сохранён: Загрузки → ZenTap"
+            self._incoming = None
+
+    @property
+    def listening(self):
+        return self._player is not None
+
+    def listen(self, on):
+        """Включает и выключает звук того компьютера."""
+        if on == self.listening:
+            return
+        if not sound.available:
+            self.note = "Звук в окне управления пока работает только на Mac."
+            return
+        player, self._player = self._player, sound.Player() if on else None
+        if player:
+            player.close()
+        self.send({"t": "audio", "on": on})
+
+    def upload(self, path):
+        """Отправляет файл на тот компьютер; ход виден в note."""
+        if self._ws and self.is_alive():
+            self.send_coroutine(self._upload(Path(path)))
+
+    async def _upload(self, path):
+        try:
+            size = left = path.stat().st_size
+            await self._ws.send(json.dumps({"t": "file", "name": path.name, "size": size}))
+            with open(path, "rb") as file:
+                while left and (chunk := file.read(min(zentap.CHUNK, left))):
+                    left -= len(chunk)
+                    await self._ws.send(json.dumps({"t": "data", "d": base64.b64encode(chunk).decode()}))
+                    self.note = f"Отправляю «{path.name}»: {100 - left * 100 // size}%"
+        except OSError as error:
+            self.note = f"Не удалось прочитать «{path.name}»: {error.strerror}"
+        except Exception:
+            pass  # соединение закрывается; причину покажет run()
+
+    def answer(self, ok):
+        """Ответ на вопрос того компьютера, пускать ли новое устройство."""
+        if self.ask:
+            self.send({"t": "answer", "id": self.ask[0], "ok": ok})
+            self.ask = None
+
+    def send(self, command):
+        if self._ws and self.is_alive():
+            self.send_coroutine(self._send(command))
+
+    async def _send(self, command):
+        try:
+            await self._ws.send(json.dumps(command))
+        except Exception:
+            pass  # соединение уже закрывается; причину покажет run()
+
+    def close(self):
+        if self._ws and self.is_alive():
+            self.send_coroutine(self._ws.close())
+
+    def send_coroutine(self, coroutine):
+        try:
+            asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+        except RuntimeError:  # соединение завершилось мгновение назад
+            coroutine.close()
