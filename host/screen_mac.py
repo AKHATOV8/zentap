@@ -89,7 +89,11 @@ class Screen:
             # shortcut: заблокированный Mac не показывает экран программам; чтобы входить в спящий компьютер, нужен системный агент входа
             raise RuntimeError("экран выключен или заблокирован")
         self.box = (0, 0, display.width(), display.height())
+        self._max_width, self._restarts = max_width, 0
+        self._start(display)
 
+    def _start(self, display, heard=None):
+        max_width = self._max_width
         native = Quartz.CGDisplayModeGetPixelWidth(Quartz.CGDisplayCopyDisplayMode(Quartz.CGMainDisplayID()))
         width = min(max_width, native)
         config = SC.SCStreamConfiguration.alloc().init()
@@ -104,6 +108,7 @@ class Screen:
         config.setExcludesCurrentProcessAudio_(True)
 
         self._output = _Output.alloc().init()
+        self._output.on_audio = heard
         everything = SC.SCContentFilter.alloc().initWithDisplay_excludingWindows_(display, [])
         self._stream = SC.SCStream.alloc().initWithFilter_configuration_delegate_(everything, config, self._output)
         queue = libdispatch.dispatch_queue_create(b"zentap.capture", None)
@@ -126,9 +131,18 @@ class Screen:
     def grab(self):
         """Новый кадр или None, если экран не менялся."""
         if self._output.error:
-            raise RuntimeError(f"macOS остановила захват: {self._output.error}")
+            # Система иногда сама останавливает захват (смена экрана, нехватка памяти, свой запрос разрешения).
+            # Это не повод рвать связь: запускаем захват заново; сдаёмся только после трёх неудач подряд.
+            self._restarts += 1
+            display = self._display() if self._restarts <= 3 else None
+            if display is None:
+                raise RuntimeError(f"macOS остановила захват: {self._output.error}")
+            time.sleep(0.5)
+            self._start(display, self._output.on_audio)
+            return None
         frame, self._output.frame = self._output.frame, None
         if frame:
+            self._restarts = 0
             width, height, stride, data = frame
             return Image.frombuffer("RGB", (width, height), data, "raw", "BGRX", stride, 1)
 

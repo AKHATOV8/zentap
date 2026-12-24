@@ -77,6 +77,9 @@ class Session(threading.Thread):
         self.token, self.folder = token, folder
         self.frame = self.error = self.ask = self._ws = self._loop = None
         self.connected = self.waiting = self.input_blocked = self.view_only = self.refused = False
+        self.kicked = False  # хозяин того компьютера сам отключил нас
+        self.owner_busy = False  # хозяин того компьютера сейчас сам работает мышью: наши команды не действуют
+        self.chat = []  # сообщения хозяина, которые окно ещё не показало
         self.clip = None  # текст, скопированный на том компьютере и ещё не положенный в наш буфер обмена
         self.remote_files = []  # имена файлов, скопированных на том компьютере
         self.note = ""  # что происходит с файлами, словами для человека
@@ -97,6 +100,9 @@ class Session(threading.Thread):
             self.error = "Подключение не разрешили на том компьютере."
         except ConnectionClosed as closed:
             failed = closed.rcvd and closed.rcvd.code == 1011
+            if closed.rcvd and closed.rcvd.code == 4003:
+                self.error = "Хозяин того компьютера отключил вас." if self.kicked or self.connected else "Подключение не разрешили на том компьютере."
+                return
             self.error = "Тот компьютер не смог показать экран. Возможно, он спит или заблокирован, либо ZenTap на нём не разрешена «Запись экрана»." if failed else "Связь оборвалась."
         except ssl.SSLError:
             self.error = "Ответил другой компьютер, не тот, чей это ID. Подключение отменено."
@@ -140,6 +146,10 @@ class Session(threading.Thread):
                     self.waiting = True
                 elif message == '"no-input"':
                     self.input_blocked = True
+                elif message == '"bye"':
+                    self.kicked = True
+                elif message in ('"owner"', '"free"'):
+                    self.owner_busy = message == '"owner"'
                 elif message == '"input-ok"':
                     self.input_blocked = False
                 elif message == '"view-only"':
@@ -155,6 +165,8 @@ class Session(threading.Thread):
     def _hear(self, message):
         if "ask" in message:
             self.ask = (message["ask"], message.get("name", "")) if message["ask"] else None
+        elif "chat" in message:
+            self.chat.append(str(message["chat"]))
         elif "clip" in message:
             self.clip = message["clip"]
         elif "files" in message:
@@ -187,6 +199,10 @@ class Session(threading.Thread):
         if player:
             player.close()
         self.send({"t": "audio", "on": on})
+
+    def say(self, text):
+        """Сообщение хозяину того компьютера."""
+        self.send({"t": "chat", "s": text})
 
     def upload(self, path):
         """Отправляет файл на тот компьютер; ход виден в note."""

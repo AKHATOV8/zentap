@@ -116,11 +116,13 @@ struct WelcomeView: View {
                     withAnimation(.smooth) { fresh = found }
                     offersUpdate = found != nil  // один раз говорим заметно, окном
                 }
-                .alert("Вышла версия \(fresh?.version ?? "")", isPresented: $offersUpdate, presenting: fresh) { fresh in
-                    Button("Скачать") { openURL(fresh.page) }
-                    Button("Позже", role: .cancel) {}
-                } message: { fresh in
-                    Text(fresh.notes.isEmpty ? "У вас версия \(Update.current)." : "У вас версия \(Update.current).\n\nЧто нового: \(fresh.notes)")
+                .sheet(isPresented: $offersUpdate) {
+                    if let fresh {
+                        UpdateCard(fresh: fresh) { offersUpdate = false }
+                            .presentationDetents([.medium])
+                            .presentationBackground(Theme.surface)
+                            .presentationCornerRadius(28)
+                    }
                 }
                 .appearing(shown, delay: 0)
 
@@ -253,6 +255,54 @@ struct WelcomeView: View {
     }
 }
 
+/// Уведомление о новой версии: что в ней нового и кнопка загрузки.
+private struct UpdateCard: View {
+    let fresh: Update.Release
+    let close: () -> Void
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "arrow.up.circle.fill")
+                .font(.system(size: 34, weight: .semibold))
+                .foregroundStyle(Theme.mint)
+                .frame(width: 76, height: 76)
+                .background(Theme.mint.opacity(0.16), in: .circle)
+                .overlay(Circle().strokeBorder(Theme.mint.opacity(0.5)))
+                .accessibilityHidden(true)
+            Text("Доступно обновление").font(.title2.bold())
+            Text("версия \(fresh.version)")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Theme.mint)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Theme.mint.opacity(0.16), in: .capsule)
+            ScrollView {
+                Text((fresh.notes.isEmpty ? "" : "Что нового:\n\(fresh.notes)\n\n") + "У вас версия \(Update.current).")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+            }
+            Button {
+                openURL(fresh.page)
+                close()
+            } label: {
+                Text("Скачать").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .foregroundStyle(.white)
+            .background(Theme.accent, in: .rect(cornerRadius: Theme.corner, style: .continuous))
+            Button(action: close) {
+                Text("Позже").frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .foregroundStyle(Theme.secondaryText)
+            .background(Theme.raised, in: .rect(cornerRadius: Theme.corner, style: .continuous))
+        }
+        .padding(24)
+        .preferredColorScheme(.dark)
+    }
+}
+
 struct RemoteScreen: View {
     let pairing: Pairing
     let forget: () -> Void
@@ -275,6 +325,9 @@ struct RemoteScreen: View {
         .animation(.easeOut(duration: 0.25), value: showsName)
         .animation(.smooth(duration: 0.35), value: connection.state)  // «подключаюсь», ошибка и экран сменяют друг друга плавно
         .animation(.smooth(duration: 0.3), value: connection.inputBlocked)
+        .animation(.smooth(duration: 0.3), value: connection.ownerBusy)
+        .animation(.smooth(duration: 0.3), value: connection.incoming)
+        .sensoryFeedback(.impact(weight: .light), trigger: connection.chat.count)
         .sensoryFeedback(trigger: connection.state) { _, new in
             switch new {
             case .connected: .success
@@ -308,7 +361,7 @@ struct RemoteScreen: View {
                 showsKeys = false
                 forget()
             }
-            .presentationDetents([.height(330), .large])
+            .presentationDetents([.height(400), .large])
             .presentationBackgroundInteraction(.enabled)
             .presentationDragIndicator(.visible)
             .presentationBackground(Theme.surface)
@@ -317,7 +370,28 @@ struct RemoteScreen: View {
     }
 
     @ViewBuilder private var notice: some View {
-        if let note = connection.note {
+        if let incoming = connection.incoming {
+            // Сообщение хозяина видно сразу, поверх экрана; ответить можно в разделе клавиш, в «Чате»
+            Label("Хозяин: \(incoming)", systemImage: "message.fill")
+                .font(.footnote.weight(.medium))
+                .padding(14)
+                .background(Theme.raised, in: .rect(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.mint.opacity(0.6)))
+                .padding(10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .onTapGesture { showsKeys = true }
+                .task(id: incoming) {
+                    try? await Task.sleep(for: .seconds(8))
+                    connection.clearIncoming()
+                }
+        } else if connection.ownerBusy {
+            Label("Хозяин сейчас управляет сам — ваши нажатия ждут.", systemImage: "person.fill")
+                .font(.footnote.weight(.medium))
+                .padding(14)
+                .background(Theme.raised, in: .rect(cornerRadius: 18, style: .continuous))
+                .padding(10)
+                .transition(.opacity)
+        } else if let note = connection.note {
             // Ход передачи файла; сам исчезает через несколько секунд
             Label(note, systemImage: "doc.fill")
                 .font(.footnote.weight(.medium))
@@ -367,7 +441,7 @@ struct RemoteScreen: View {
             EmptyView()
         case .failed(let reason):
             VStack(spacing: 18) {
-                Image(systemName: "wifi.exclamationmark")
+                Image(systemName: reason == Connection.kickedText || reason == Connection.deniedText ? "person.fill.xmark" : "wifi.exclamationmark")
                     .symbolEffect(.bounce, value: reason)
                     .font(.title)
                     .foregroundStyle(Theme.indigo)
@@ -375,7 +449,7 @@ struct RemoteScreen: View {
                     .background(Theme.raised, in: .circle)
                     .accessibilityHidden(true)
                 Text(reason).multilineTextAlignment(.center)
-                if reason != Connection.deniedText {
+                if reason != Connection.deniedText && reason != Connection.kickedText {
                     Text("Пробую подключиться снова…").font(.footnote).foregroundStyle(Theme.secondaryText)
                 }
                 Button("Войти заново", role: .destructive, action: forget)
@@ -443,10 +517,46 @@ private struct KeysSheet: View {
 
     private let columns = [GridItem(.adaptive(minimum: 62), spacing: 6)]
     @State private var picksFile = false
+    @State private var draft = ""
+
+    private func sendDraft() {
+        connection.say(draft)
+        draft = ""
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 8) {
+                    header("Чат с хозяином компьютера")
+                    ForEach(connection.chat.suffix(3)) { line in
+                        Text(line.text)
+                            .font(.subheadline)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(line.mine ? Theme.accent : Theme.raised, in: .rect(cornerRadius: 14, style: .continuous))
+                            .frame(maxWidth: .infinity, alignment: line.mine ? .trailing : .leading)
+                            .transition(.scale(scale: 0.9, anchor: line.mine ? .bottomTrailing : .bottomLeading).combined(with: .opacity))
+                            .accessibilityLabel(line.mine ? "Вы: \(line.text)" : "Хозяин: \(line.text)")
+                    }
+                    HStack(spacing: 6) {
+                        TextField("Сообщение", text: $draft)
+                            .submitLabel(.send)
+                            .onSubmit(sendDraft)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(Theme.raised, in: .rect(cornerRadius: 12, style: .continuous))
+                        Button("Отправить", systemImage: "arrow.up.circle.fill", action: sendDraft)
+                            .labelStyle(.iconOnly)
+                            .font(.title)
+                            .tint(Theme.accent)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                .animation(.smooth(duration: 0.25), value: connection.chat.count)
+                .disabled(connection.state != .connected)
+
                 ForEach(KeyGroup.allCases, id: \.self) { group in
                     VStack(alignment: .leading, spacing: 8) {
                         header(group.rawValue)

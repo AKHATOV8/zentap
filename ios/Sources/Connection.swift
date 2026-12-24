@@ -20,6 +20,19 @@ final class Connection {
     private(set) var inputBlocked = false
     /// Хозяин компьютера включил «только просмотр»: нажатия не выполняются.
     private(set) var viewOnly = false
+    /// Хозяин компьютера сейчас сам работает мышью: наши нажатия ждут, он главнее.
+    private(set) var ownerBusy = false
+    /// Переписка с хозяином компьютера.
+    private(set) var chat: [ChatLine] = []
+    /// Только что пришедшее сообщение хозяина: показываем поверх экрана.
+    private(set) var incoming: String?
+
+    struct ChatLine: Identifiable {
+        let id = UUID()
+        let mine: Bool
+        let text: String
+    }
+
     /// Слушаем ли звук компьютера.
     private(set) var soundOn = false
     @ObservationIgnored private let sound = Sound()
@@ -27,6 +40,8 @@ final class Connection {
     private(set) var request: AccessRequest?
     /// Хозяин отказал: пробовать снова без его ведома нельзя.
     @ObservationIgnored private var denied = false
+    /// Хозяин сам отключил нас посреди работы.
+    @ObservationIgnored private var dismissed = false
 
     struct AccessRequest: Equatable {
         let ask: String
@@ -51,6 +66,7 @@ final class Connection {
     }()
 
     static let deniedText = "Хозяин компьютера не разрешил подключение."
+    static let kickedText = "Хозяин компьютера отключил вас."
 
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     /// Компьютер не ответил на подключение за 8 секунд.
@@ -78,6 +94,8 @@ final class Connection {
         self.socket = socket
         inputBlocked = false
         viewOnly = false
+        ownerBusy = false
+        dismissed = false
         self.request = nil
         remoteFiles = []
         stopSound()  // после переподключения компьютер звук не шлёт, пока не попросим снова
@@ -104,8 +122,9 @@ final class Connection {
                 self.request = nil
                 try? download?.file.close()
                 download = nil
-                denied = socket.closeCode.rawValue == 4003 || socket.closeReason == Data("denied".utf8)
-                if !Task.isCancelled { state = .failed(timedOut ? Self.noAnswerText : Self.explain(error, socket, denied: denied)) }
+                denied = dismissed || socket.closeCode.rawValue == 4003 || socket.closeReason == Data("denied".utf8)
+                let kicked = dismissed || (denied && state == .connected)  // уже управляли — значит, хозяин отключил сам
+                if !Task.isCancelled { state = .failed(timedOut ? Self.noAnswerText : kicked ? Self.kickedText : Self.explain(error, socket, denied: denied)) }
             }
         } onCancel: {
             socket.cancel(with: .goingAway, reason: nil)
@@ -123,6 +142,12 @@ final class Connection {
             inputBlocked = true
         case .string("\"input-ok\""):
             inputBlocked = false
+        case .string("\"bye\""):
+            dismissed = true
+        case .string("\"owner\""):
+            ownerBusy = true
+        case .string("\"free\""):
+            ownerBusy = false
         case .string("\"view-only\""):
             viewOnly = true
         case .string("\"no-audio\""):
@@ -168,6 +193,9 @@ final class Connection {
         if let asked = message["ask"] {
             // пустой вопрос — его уже решили в другом месте
             request = (asked as? String).map { AccessRequest(ask: $0, name: message["name"] as? String ?? "") }
+        } else if let text = message["chat"] as? String {
+            chat.append(ChatLine(mine: false, text: text))
+            incoming = text
         } else if let text = message["clip"] as? String {
             // Скопированное на компьютере сразу лежит в буфере телефона: запись система не спрашивает
             UIPasteboard.general.string = text
@@ -268,6 +296,18 @@ final class Connection {
         }
     }
 
+    /// Сообщение хозяину компьютера.
+    func say(_ text: String) {
+        let text = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+        guard !text.isEmpty, state == .connected else { return }
+        chat.append(ChatLine(mine: true, text: text))
+        send(["t": "chat", "s": text])
+    }
+
+    func clearIncoming() {
+        incoming = nil
+    }
+
     func clearNote() {
         note = nil
     }
@@ -302,7 +342,7 @@ final class Connection {
         return noAnswerText
     }
 
-    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и телефон подключён к той же сети Wi-Fi, а не к мобильному интернету."
+    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и телефон подключён к той же сети Wi-Fi, а не к мобильному интернету. Если компьютер перешёл в другую сеть, его ID сменился: войдите заново с ID из окна ZenTap."
 }
 
 /// Доверяет только тому сертификату, отпечаток которого был в QR-коде.

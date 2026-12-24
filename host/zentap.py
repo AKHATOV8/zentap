@@ -288,7 +288,9 @@ class Access:
 
     def __init__(self, folder=None, on_ask=None):
         self.folder, self.on_ask = folder, on_ask
-        self.on_guests = None  # кому сообщать адреса подключённых устройств
+        self.on_guests = None  # кому сообщать, кто сейчас подключён
+        self.on_chat = None  # кому отдавать сообщения чата от подключённых
+        self.names, self.blocked = {}, set()  # кто есть кто из подключённых; кому хозяин закрыл вход
         self.settings = {**DEFAULTS, **(load_json(folder / "settings.json", {}) if folder else {})}
         self.devices = load_json(folder / "devices.json", {}) if folder else {}
         self.connected, self.pending, self.loop = set(), {}, None
@@ -297,7 +299,29 @@ class Access:
     def guests(self):
         """Сообщает главному окну, кто сейчас подключён: оно не даст закрыть ZenTap и подключиться «по кругу»."""
         if self.on_guests:
-            self.on_guests(sorted({ws.remote_address[0] for ws in self.connected}))
+            self.on_guests([{"address": ws.remote_address[0], "name": self.names[ws][0], "device": self.names[ws][1]} for ws in self.connected])
+
+    def kick(self, device, forbid=False):
+        """Хозяин отключает устройство. forbid — ещё и закрывает ему вход, пока ZenTap не перезапустят.
+
+        shortcut: запрет держится в памяти и по номеру устройства, который устройство называет само;
+        для чужих людей надёжнее сменить пароль — это отключает всех.
+        """
+        if forbid and device:
+            self.blocked.add(device)
+            if self.devices.pop(device, None) is not None and self.folder:
+                save_json(self.folder / "devices.json", self.devices)
+        for ws in list(self.connected):
+            if self.names[ws][1] == device:
+                asyncio.ensure_future(self._drop(ws))
+
+    @staticmethod
+    async def _drop(ws):
+        try:
+            await ws.send('"bye"')  # прямым текстом: телефон не всегда видит код закрытия и иначе подключился бы снова
+        except ConnectionClosed:
+            pass
+        await ws.close(4003, "denied")
 
     async def tell(self, message):
         for ws in list(self.connected):
@@ -308,6 +332,8 @@ class Access:
 
     async def allowed(self, ws, device, name, wait=60):
         """Пускать ли устройство. Знакомое — сразу; новое при включённом подтверждении ждёт ответа хозяина."""
+        if device in self.blocked:
+            return False
         if device in self.devices or not self.settings["confirm"]:
             if device and device not in self.devices:
                 self.remember(device, name)
@@ -344,11 +370,43 @@ class Access:
 access = Access()
 
 
+class Owner:
+    """Замечает, когда хозяин сам берётся за мышь или клавиатуру: в эти секунды управляющий вмешаться не может."""
+
+    HOLD = 2.0  # сколько секунд после последнего движения хозяина чужие команды не выполняются
+
+    def __init__(self):
+        self.last = 0.0
+
+    def touched(self, *event):
+        if not event[-1]:  # последний признак — «событие послала программа»: свои же команды хозяином не считаем
+            self.last = time.monotonic()
+
+    def watch(self):
+        from pynput import keyboard, mouse
+
+        mouse.Listener(on_move=self.touched, on_click=self.touched, on_scroll=self.touched).start()
+        if not MAC:
+            # shortcut: на Mac слежение за клавиатурой требует ещё одного разрешения («Мониторинг ввода»),
+            # поэтому там хозяина узнаём по мыши; добавить клавиатуру, если этого окажется мало
+            keyboard.Listener(on_press=self.touched).start()
+
+    @property
+    def active(self):
+        return time.monotonic() - self.last < self.HOLD
+
+
+owner = Owner()
+
+
 async def _send_screen(ws, screen, control, ready, worker, quality):
     """Следующий кадр уходит только после ответа телефона, поэтому задержка не копится."""
-    loop, last = asyncio.get_running_loop(), None
+    loop, last, yielded = asyncio.get_running_loop(), None, False
     try:
         while True:
+            if owner.active != yielded:  # управляющий видит, что хозяин взял управление, и когда отпустил
+                yielded = owner.active
+                await ws.send('"owner"' if yielded else '"free"')
             cursor = control.cursor()
             if cursor != last:
                 last = cursor
@@ -405,6 +463,7 @@ async def client(ws):
         if not await access.allowed(ws, headers.get("X-Device", "")[:64], name):
             await ws.close(4003, "denied")
             return
+        access.names[ws] = (name, headers.get("X-Device", "")[:64])
         access.connected.add(ws)
         access.guests()
         width, quality = QUALITY[access.settings["quality"]]
@@ -436,6 +495,9 @@ async def client(ws):
                     await ws.send('"no-audio"')  # этот компьютер не умеет снимать свой звук
                 elif command.get("on"):
                     sound = asyncio.create_task(_send_sound(ws, screen))
+            elif command["t"] == "chat":  # переписываться можно и в режиме «только просмотр»
+                if access.on_chat and (text := str(command.get("s", "")).strip()[:500]):
+                    access.on_chat(name, text)
             elif view_only:
                 continue
             elif command["t"] == "clip":
@@ -449,6 +511,8 @@ async def client(ws):
                 incoming.feed(base64.b64decode(command["d"]))
             elif command["t"] == "fetch":
                 sending = asyncio.create_task(send_files(ws, access.copied))
+            elif owner.active:
+                control.release()  # хозяин главнее: пока он работает сам, чужие мышь и клавиатура не действуют
             else:
                 control.handle(command)
             if incoming and incoming.left == 0:
@@ -457,8 +521,10 @@ async def client(ws):
     except ConnectionClosed:
         pass
     finally:
-        access.connected.discard(ws)
-        access.guests()
+        if ws in access.connected:
+            access.connected.discard(ws)
+            access.guests()
+        access.names.pop(ws, None)
         if control:
             control.release()
         if incoming:
@@ -645,12 +711,13 @@ def ask_mac_permissions():
         print("   Затем полностью закройте его и запустите ZenTap снова.\n")
 
 
-async def main(on_ask=None, on_guests=None):
+async def main(on_ask=None, on_guests=None, on_chat=None):
     global access
     if MAC:
         ask_mac_permissions()
     access = Access(DATA, on_ask)
-    access.on_guests = on_guests
+    access.on_guests, access.on_chat = on_guests, on_chat
+    owner.watch()
     access.loop = asyncio.get_running_loop()
     token, tls, fingerprint, password = credentials(DATA)
     # shortcut: ID — это адрес в локальной сети, он меняется вместе с IP и не работает через интернет; для этого нужен свой сервер-посредник

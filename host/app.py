@@ -15,6 +15,7 @@ import webbrowser
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 import traceback
 from tkinter import filedialog, messagebox
 
@@ -81,15 +82,21 @@ def run_host(port):
 
     def listen():
         for line in link.makefile("r", encoding="utf-8"):
-            answer = json.loads(line)
-            zentap.access.loop.call_soon_threadsafe(zentap.access.answer, answer["answer"], answer["ok"])
+            order, access = json.loads(line), zentap.access
+            if "answer" in order:
+                access.loop.call_soon_threadsafe(access.answer, order["answer"], order["ok"])
+            elif "kick" in order:  # хозяин отключает устройство (и, если forbid, закрывает ему вход)
+                access.loop.call_soon_threadsafe(access.kick, order["kick"], order.get("forbid", False))
+            elif "say" in order:  # хозяин пишет в чат всем подключённым
+                asyncio.run_coroutine_threadsafe(access.tell({"chat": order["say"]}), access.loop)
         os._exit(0)  # связь оборвалась — окна больше нет, даже если оно упало
 
     threading.Thread(target=listen, daemon=True).start()
     try:
         asyncio.run(zentap.main(
             lambda request, name: link.sendall((json.dumps({"ask": request, "name": name}) + "\n").encode()),
-            lambda addresses: link.sendall((json.dumps({"guests": addresses}) + "\n").encode()),
+            lambda guests: link.sendall((json.dumps({"guests": guests}) + "\n").encode()),
+            lambda name, text: link.sendall((json.dumps({"chat": text, "from": name}) + "\n").encode()),
         ))
     except BaseException:
         traceback.print_exc()
@@ -301,6 +308,88 @@ def logo(parent, size):
     return canvas
 
 
+def notice(parent, mark, title, text, yes, no=None, badge=None, color=None):
+    """Наше окно-уведомление вместо системного: значок, заголовок, метка, текст и кнопки. Возвращает True, если нажали главную."""
+    color = color or INDIGO
+    window = tk.Toplevel(parent)
+    window.title("ZenTap")
+    window.configure(bg=SURFACE, padx=28, pady=24)
+    window.resizable(False, False)
+    window.transient(parent)
+    answer = []
+
+    def close(ok):
+        answer.append(ok)
+        window.destroy()
+
+    icon = tk.Canvas(window, width=72, height=72, bg=SURFACE, highlightthickness=0)
+    icon.pack()
+    rounded(icon, 2, 2, 70, 70, 34, mix(SURFACE, color, 0.22), color, back=SURFACE)
+    icon.create_text(36, 35, text=mark, fill=color, font=(FONT, 28, "bold"))
+    tk.Label(window, text=title, bg=SURFACE, fg="white", font=(FONT, 19, "bold"), wraplength=340, justify="center").pack(pady=(14, 0))
+    if badge:
+        width = tkfont.Font(font=(FONT, 12, "bold")).measure(badge) + 26
+        pill = tk.Canvas(window, width=width, height=26, bg=SURFACE, highlightthickness=0)
+        pill.pack(pady=(10, 0))
+        rounded(pill, 0, 0, width, 26, 13, mix(SURFACE, color, 0.22), back=SURFACE)
+        pill.create_text(width / 2, 13, text=badge, fill=color, font=(FONT, 12, "bold"))
+    tk.Label(window, text=text, bg=SURFACE, fg=TEXT, font=(FONT, 13), wraplength=340, justify="center").pack(pady=(12, 20))
+    main = Button(window, yes, lambda: close(True), width=340)
+    main.pack()
+    if no:
+        Button(window, no, lambda: close(False), quiet=True, width=340).pack(pady=(8, 0))
+    window.protocol("WM_DELETE_WINDOW", lambda: close(False))
+    window.bind("<Escape>", lambda event: close(False))
+    window.update_idletasks()
+    x = parent.winfo_rootx() + (parent.winfo_width() - window.winfo_width()) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - window.winfo_height()) // 3
+    window.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    appear(window)
+    window.lift()
+    main.focus_set()
+    window.grab_set()
+    parent.wait_window(window)
+    return bool(answer and answer[0])
+
+
+class Chat(tk.Frame):
+    """Переписка: лента сообщений и строка ввода. send(текст) вызывается, когда человек отправляет сообщение."""
+
+    def __init__(self, parent, send, me="Вы"):
+        super().__init__(parent, bg=parent["bg"])
+        self.send, self.me = send, me
+        self.log = tk.Text(self, height=4, width=10, wrap="word", state="disabled", bg=RAISED, fg=TEXT, relief="flat", bd=0, highlightthickness=0, font=(FONT, 12), padx=10, pady=8, spacing3=4)
+        self.log.tag_configure("me", foreground=INDIGO, font=(FONT, 12, "bold"))
+        self.log.tag_configure("them", foreground=MINT, font=(FONT, 12, "bold"))
+        self.log.pack(fill="both", expand=True)
+        field = Panel(self, RAISED, 10, 8, LINE)
+        field.pack(fill="x", pady=(8, 0))
+        self.entry = tk.Entry(field.body, font=(FONT, 13), bg=RAISED, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
+        self.entry.pack(fill="x")
+        self.entry.bind("<FocusIn>", lambda event: field.glow(INDIGO))
+        self.entry.bind("<FocusOut>", lambda event: field.glow(LINE))
+        self.entry.bind("<Return>", self._send)
+        self.field = field
+        self.add("", "Напишите сообщение и нажмите Enter.")
+
+    def _send(self, event=None):
+        text = self.entry.get().strip()[:500]
+        if text:
+            self.entry.delete(0, "end")
+            self.add(self.me, text, mine=True)
+            self.send(text)
+
+    def add(self, who, text, mine=False):
+        self.log.configure(state="normal")
+        if who:
+            self.log.insert("end", who + ": ", "me" if mine else "them")
+        self.log.insert("end", text + "\n")
+        self.log.configure(state="disabled")
+        self.log.see("end")
+        if who and not mine:
+            self.field.flash(MINT)  # пришло сообщение — поле ввода на миг загорается
+
+
 class Main(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -323,15 +412,18 @@ class Main(tk.Tk):
         right.grid(row=1, column=1, sticky="n")
 
         _, _, _, password = zentap.credentials(zentap.DATA)
-        number = zentap.show_id(zentap.computer_id(zentap.lan_address()))
+        self.address, self.looked = zentap.lan_address(), time.monotonic()
+        number = zentap.show_id(zentap.computer_id(self.address))
         mine = self._card(left, "Этот компьютер")
-        self._value(mine, "ID", number)
+        self.mine_card = mine.master
+        self.id_field = self._value(mine, "ID", number)
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password))
         choice = tk.Frame(mine, bg=SURFACE)
         choice.pack(fill="x", pady=(10, 0))
         tk.Label(choice, text="Длина пароля", bg=SURFACE, fg=MUTED, font=(FONT, 13)).pack(side="left")
         Switch(choice, ("4 цифры", "6 цифр"), 0 if len(password) == 4 else 1, lambda strong: self.show_password(zentap.new_password(zentap.DATA, strong))).pack(side="right")
-        self._note(mine, "Никому их не показывайте: они дают полный доступ к этому компьютеру. Смена длины создаёт новый пароль и отключает все устройства.").pack(anchor="w", pady=(10, 0))
+        self._note(mine, "Введите эти ID и пароль в ZenTap на iPhone или втором компьютере. Оба устройства должны быть в одной сети Wi-Fi.", TEXT).pack(anchor="w", pady=(14, 0))
+        self._note(mine, "Никому их не показывайте: они дают полный доступ к этому компьютеру. Смена длины создаёт новый пароль и отключает все устройства.").pack(anchor="w", pady=(8, 0))
         self.warning = self._note(mine, "", WARN)
         self.warning.configure(cursor="hand2", font=(FONT, 12, "bold"))
         self.warning.bind("<Button-1>", lambda event: self._open_settings())
@@ -342,11 +434,15 @@ class Main(tk.Tk):
         self.updating = self.swap = self.update_failed = None  # идёт ли установка; готовая замена; не вышло
         threading.Thread(target=self._look_for_update, daemon=True).start()
 
-        self._steps(self._card(left, "Как подключиться сюда"), (
-            "Откройте ZenTap на iPhone или на втором компьютере.",
-            "Введите там ID и пароль, показанные выше.",
-            "Оба устройства должны быть в одной сети Wi-Fi.",
-        ))
+        # Кто сейчас управляет этим компьютером: видно всегда, отключить можно в любую секунду
+        guests = self._card(left, "Сейчас управляют этим компьютером")
+        self.guests_card = guests.master
+        self.guest_rows = tk.Frame(guests, bg=SURFACE)
+        self.guest_rows.pack(fill="x")
+        self._note(guests, "Пока вы сами двигаете мышью, управляете только вы. «Запретить вход» не пустит устройство, пока ZenTap не перезапустят.").pack(anchor="w", pady=(4, 10))
+        self.chat = Chat(guests, lambda text: self._order({"say": text}))
+        self.chat.pack(fill="x")
+        self.guests_card.pack_forget()
 
         other = self._card(right, "Управлять другим компьютером")
         self.id_entry = self._entry(other, "ID")
@@ -360,12 +456,7 @@ class Main(tk.Tk):
         self.recent_box.pack(fill="x")
         self._show_recent()
 
-        key = "⌘" if MAC else "Ctrl+"
-        self._steps(self._card(right, "В окне управления"), (
-            "Мышь, прокрутка и клавиатура работают как на своём компьютере.",
-            f"{key}C, {key}V, {key}X, {key}Z и {key}A выполняются на том компьютере.",
-            "Чтобы отключиться, закройте окно.",
-        ))
+        self._note(other, "В окне управления мышь и клавиатура работают как на своём компьютере. Чтобы отключиться, закройте окно.").pack(anchor="w", pady=(14, 0))
 
         # Через эту связь приём подключений спрашивает, пускать ли новое устройство
         self.control, self.link, self.asks = socket.create_server(("127.0.0.1", 0)), None, queue.SimpleQueue()
@@ -414,12 +505,16 @@ class Main(tk.Tk):
 
     def show_password(self, password):
         """Показывает новый пароль и перезапускает приём подключений, чтобы он начал действовать."""
-        self.password_field.configure(state="normal")
-        self.password_field.delete(0, "end")
-        self.password_field.insert(0, zentap.show_password(password))
-        self.password_field.configure(state="readonly")
-        animate(self.password_field, 900, lambda t: self.password_field.configure(fg=mix(MINT, "#FFFFFF", t)))  # новый пароль заметно «загорается»
+        self._show(self.password_field, zentap.show_password(password))
         self.restart_host()
+
+    def _show(self, field, value):
+        """Ставит в поле новое значение; оно заметно «загорается» мятным."""
+        field.configure(state="normal")
+        field.delete(0, "end")
+        field.insert(0, value)
+        field.configure(state="readonly")
+        animate(field, 900, lambda t: field.configure(fg=mix(MINT, "#FFFFFF", t)))
 
     def restart_host(self):
         # Приём подключений читает пароль и настройки при запуске
@@ -448,13 +543,6 @@ class Main(tk.Tk):
     def _note(self, parent, text, color=MUTED):
         return tk.Label(parent, text=text, bg=SURFACE, fg=color, font=(FONT, 12), justify="left", anchor="w", wraplength=CARD - 44)
 
-    def _steps(self, parent, lines):
-        for number, line in enumerate(lines, 1):
-            row = tk.Frame(parent, bg=SURFACE)
-            row.pack(fill="x", pady=3)
-            tk.Label(row, text=number, bg=SURFACE, fg=INDIGO, font=(FONT, 13, "bold"), width=2, anchor="w").pack(side="left", anchor="n")
-            tk.Label(row, text=line, bg=SURFACE, fg=TEXT, font=(FONT, 13), justify="left", anchor="w", wraplength=CARD - 76).pack(side="left")
-
     def _say(self, text, color=WARN):
         """Сообщение под кнопкой; пустое — строка убирается и не оставляет дыры."""
         if text and text != self.status["text"]:  # новое сообщение проявляется, а не выскакивает
@@ -467,13 +555,29 @@ class Main(tk.Tk):
         while not self.asks.empty():
             ask = self.asks.get()
             if "guests" in ask:
-                self.guests = ask["guests"]
+                self._show_guests(ask["guests"])
+                continue
+            if "chat" in ask:
+                self.chat.add(ask["from"], ask["chat"])
+                self.deiconify()
+                self.lift()
                 continue
             self.lift()
             self.focus_force()
-            ok = messagebox.askyesno("ZenTap", f"«{ask['name']}» хочет управлять этим компьютером.\n\nРазрешить?", parent=self)
-            if self.link:
-                self.link.sendall((json.dumps({"answer": ask["ask"], "ok": ok}) + "\n").encode())
+            ok = notice(self, "?", f"«{ask['name']}» хочет управлять этим компьютером", "Разрешайте, только если это ваше устройство. Пароль оно уже ввело верно.", "Разрешить", "Отклонить", color=MINT)
+            self._order({"answer": ask["ask"], "ok": ok})
+        if time.monotonic() - self.looked > 5:
+            # ID — это адрес в сети: сменили Wi-Fi — он другой. Показываем новый, иначе по старому не войти.
+            self.looked = time.monotonic()
+            try:
+                address = zentap.lan_address()
+            except OSError:  # сети сейчас нет вовсе — ждём, пока появится
+                address = self.address
+            if address != self.address:
+                self.address = address
+                self._show(self.id_field, zentap.show_id(zentap.computer_id(address)))
+                self._say("Сеть сменилась — у этого компьютера новый ID. Вводите на телефоне его.", MUTED)
+                self.restart_host()
         problems = []
         if self.host.poll() is not None:
             self.guests = []  # приём подключений не работает — значит, никто не подключён
@@ -522,9 +626,9 @@ class Main(tk.Tk):
         version, _, notes = self.fresh[:3]
         self.deiconify()
         self.lift()
-        news = f"Что нового: {notes}\n\n" if notes else ""
-        question = "Обновить сейчас? Программа перезапустится сама." if update.automatic(self.fresh) else "Открыть страницу загрузки?"
-        if messagebox.askyesno("Обновление ZenTap", f"Вышла версия {version} — у вас {update.VERSION}.\n\n{news}{question}", parent=self):
+        auto = update.automatic(self.fresh)
+        text = (f"Что нового:\n{notes}\n\n" if notes else "") + f"У вас версия {update.VERSION}. " + ("ZenTap скачает обновление и перезапустится сам." if auto else "Откроется страница загрузки.")
+        if notice(self, "↑", "Доступно обновление", text, "Обновить" if auto else "Скачать", "Позже", badge=f"версия {version}", color=MINT):
             self._update()
 
     def _update(self):
@@ -551,6 +655,45 @@ class Main(tk.Tk):
             self.fresh = update.check()
             time.sleep(15 * 60)  # новую версию замечаем за четверть часа, не дожидаясь перезапуска
 
+    def _order(self, order):
+        """Распоряжение приёму подключений: ответ на запрос, отключить устройство, сообщение в чат."""
+        if self.link:
+            try:
+                self.link.sendall((json.dumps(order) + "\n").encode())
+            except OSError:  # приём подключений как раз перезапускается
+                pass
+
+    def _show_guests(self, guests):
+        """Список тех, кто управляет компьютером, с кнопками «Отключить» и «Запретить»."""
+        arrived = [guest for guest in guests if guest not in self.guests]
+        self.guests = guests
+        for row in self.guest_rows.winfo_children():
+            row.destroy()
+        for guest in guests:
+            row = tk.Frame(self.guest_rows, bg=SURFACE)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text="●", bg=SURFACE, fg=MINT, font=(FONT, 11)).pack(side="left")
+            who = tk.Frame(row, bg=SURFACE)
+            who.pack(side="left", padx=(8, 0))
+            tk.Label(who, text=guest["name"], bg=SURFACE, fg="white", font=(FONT, 14, "bold"), anchor="w").pack(anchor="w")
+            tk.Label(who, text=guest["address"], bg=SURFACE, fg=MUTED, font=(FONT, 11), anchor="w").pack(anchor="w")
+            actions = tk.Frame(self.guest_rows, bg=SURFACE)
+            actions.pack(fill="x", pady=(6, 4))
+            Button(actions, "Отключить", lambda guest=guest: self._order({"kick": guest["device"]}), quiet=True, width=(CARD - 48) // 2).pack(side="left")
+            Button(actions, "Запретить вход", lambda guest=guest: self._order({"kick": guest["device"], "forbid": True}), quiet=True, width=(CARD - 48) // 2).pack(side="right")
+        if guests:
+            self.guests_card.pack(pady=(0, 16), before=self.mine_card)  # наверху: кто управляет — главное, что должен видеть хозяин
+        else:
+            self.guests_card.pack_forget()
+        self.resizable(True, True)  # закреплённое окно само не растёт: отпускаем, подгоняем под содержимое, закрепляем снова
+        self.geometry("")
+        self.update_idletasks()
+        self.resizable(False, False)
+        if arrived:  # подключение не должно пройти незаметно
+            self.deiconify()
+            self.lift()
+            self.guests_card.flash(MINT, 1200)
+
     def _open_settings(self):
         if MAC:
             subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
@@ -564,7 +707,7 @@ class Main(tk.Tk):
             self._say("Проверьте ID: это число из окна ZenTap на другом компьютере.")
             self.id_entry.panel.shake()
             return
-        if reason := viewer.impossible(self.session.address, self.guests):
+        if reason := viewer.impossible(self.session.address, [guest["address"] for guest in self.guests]):
             self.session = None
             self._say(reason)
             self.id_entry.panel.shake()
@@ -702,6 +845,8 @@ class Viewer(tk.Toplevel):
         self.fetch.pack(side="left", padx=8)
         self.sound = Button(bar, "Звук: выкл", self._sound, quiet=True, width=112)
         self.sound.pack(side="left", padx=(0, 8))
+        Button(bar, "Чат", self._open_chat, quiet=True, width=70).pack(side="left", padx=(0, 8))
+        self.chat_window = self.chat = None
         self.note = tk.Label(bar, bg=SURFACE, fg=MUTED, font=(FONT, 12), anchor="w")
         self.note.pack(side="left", fill="x", expand=True)
         self.clip_seen = self._clipboard()  # то, что уже лежало в буфере, тому компьютеру не отправляем
@@ -726,6 +871,20 @@ class Viewer(tk.Toplevel):
         self.focus_force()
         self._tick()
 
+    def _open_chat(self):
+        """Отдельное окно: в окне управления все клавиши уходят на тот компьютер."""
+        if self.chat_window and self.chat_window.winfo_exists():
+            self.chat_window.lift()
+            return
+        self.chat_window = window = tk.Toplevel(self)
+        appear(window)
+        window.title(f"Чат — {self.session.address}")
+        window.configure(bg=SURFACE, padx=14, pady=14)
+        window.geometry("360x300")
+        self.chat = Chat(window, self.session.say)
+        self.chat.pack(fill="both", expand=True)
+        self.chat.entry.focus_set()
+
     def _tick(self):
         session = self.session
         if session.frame:
@@ -747,6 +906,11 @@ class Viewer(tk.Toplevel):
             title += " — только просмотр"
         elif session.input_blocked:
             title += " — тот компьютер не выполняет нажатия: ему нужен «Универсальный доступ»"
+        elif session.owner_busy:
+            title += " — хозяин сейчас управляет сам, ваши мышь и клавиатура ждут"
+        while session.chat:  # пришло сообщение от хозяина: чат открывается сам
+            self._open_chat()
+            self.chat.add("Хозяин", session.chat.pop(0))
         if session.connected and title != self.title():  # предупреждение гаснет, когда разрешение дали
             self.title(title)
         self._share_clipboard()
@@ -759,11 +923,11 @@ class Viewer(tk.Toplevel):
             hint = "На том компьютере скопирован файл «" + session.remote_files[0] + "» — его можно забрать."
         self.note.configure(text=session.note or hint)
         if session.ask:  # тот компьютер спрашивает уже подключённые устройства, пускать ли новое
-            session.answer(messagebox.askyesno("ZenTap", f"«{session.ask[1]}» хочет управлять тем компьютером.\n\nРазрешить?", parent=self))
+            session.answer(notice(self, "?", f"«{session.ask[1]}» хочет управлять тем компьютером", "Разрешайте, только если это ваше устройство.", "Разрешить", "Отклонить", color=MINT))
         if session.is_alive():
             self.after(15, self._tick)
         else:
-            messagebox.showinfo("ZenTap", session.error, parent=self)
+            notice(self.master, "!", "Связь завершена", session.error, "Понятно", color=INDIGO)
             self.destroy()
 
     def _clipboard(self):

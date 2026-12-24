@@ -321,7 +321,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsInstance(await asyncio.wait_for(ws.recv(), 2), bytes)
                     await ws.send('{"t":"down"}')
                 await asyncio.sleep(0.2)
-            self.assertEqual(guests, [["127.0.0.1"], []])  # окно узнаёт, кто подключён и когда он ушёл
+            self.assertEqual([[g["address"] for g in seen] for seen in guests], [["127.0.0.1"], []])  # окно узнаёт, кто подключён и когда он ушёл
             mouse.press.assert_called_once_with(Button.left)
             mouse.release.assert_called_once_with(Button.left)
 
@@ -447,6 +447,57 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(zentap, "input_allowed", lambda: next(answers)):
             await zentap._tell_when_allowed(Socket(), 0)
         self.assertEqual(sent, ['"input-ok"'])
+
+
+class OwnerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_wins_and_can_chat_kick_and_forbid(self):
+        mouse = MagicMock()
+        mouse.position = (500, 250)
+        access, owner, chat = zentap.Access(), zentap.Owner(), []
+        access.on_chat = lambda name, text: chat.append((name, text))
+        with (
+            patch.object(zentap, "Screen", FakeScreen),
+            patch.object(zentap, "Mouse", lambda: mouse),
+            patch.object(zentap, "Keyboard", MagicMock()),
+            patch.object(zentap, "input_allowed", lambda: True),
+            patch.object(zentap, "access", access),
+            patch.object(zentap, "owner", owner),
+        ):
+            async with serve(zentap.client, "127.0.0.1", 0) as server:
+                url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+                headers = {"X-Device": "phone-1", "X-Name": "iPhone"}
+                async with connect(url, additional_headers=headers) as ws:
+                    async def until(wanted):
+                        while (message := await asyncio.wait_for(ws.recv(), 2)) != wanted:
+                            pass
+
+                    owner.touched(10, 10, True)  # движение, посланное программой, хозяином не считается
+                    self.assertFalse(owner.active)
+                    owner.touched(10, 10, False)  # а это — сам хозяин
+                    await ws.send('{"t":"ready"}')
+                    await until('"owner"')
+                    await ws.send('{"t":"down"}')
+                    await ws.send('{"t":"chat","s":" привет "}')
+                    await asyncio.sleep(0.2)
+                    mouse.press.assert_not_called()  # пока хозяин работает сам, чужое нажатие не выполняется
+                    self.assertEqual(chat, [("iPhone", "привет")])
+                    owner.last = 0  # хозяин отпустил мышь
+                    await ws.send('{"t":"ready"}')
+                    await until('"free"')
+                    await ws.send('{"t":"down"}')
+                    await asyncio.sleep(0.2)
+                    mouse.press.assert_called_once_with(Button.left)
+                    await access.tell({"chat": "hello"})
+                    await until('{"chat": "hello"}')
+                    access.kick("phone-1", forbid=True)  # хозяин отключает и закрывает вход
+                    with self.assertRaises(ConnectionClosed) as closed:
+                        while True:
+                            await asyncio.wait_for(ws.recv(), 2)
+                    self.assertEqual(closed.exception.rcvd.code, 4003)
+                async with connect(url, additional_headers=headers) as ws:
+                    with self.assertRaises(ConnectionClosed) as closed:
+                        await asyncio.wait_for(ws.recv(), 2)
+                    self.assertEqual(closed.exception.rcvd.code, 4003)  # и обратно его уже не пускают
 
 
 class LoopTest(unittest.TestCase):
