@@ -37,12 +37,18 @@ jobs:
         shell: pwsh
         run: |
           # Та же замена, что запускает программа: тихая установка и запуск новой версии
-          python -c "import update, pathlib; update.launch(pathlib.Path('dist/ZenTap-Setup.exe').resolve()).wait()"
           $exe = "$env:LOCALAPPDATA\Programs\ZenTap\ZenTap.exe"
+          # Как при настоящем обновлении: старая программа оставляет эти переменные, а её временной папки уже нет
+          $env:_PYI_ARCHIVE_FILE = $exe
+          $env:_PYI_APPLICATION_HOME_DIR = "$env:TEMP\_MEI-gone"
+          $env:_PYI_PARENT_PROCESS_LEVEL = "1"
+          python -c "import update, pathlib; update.launch(pathlib.Path('dist/ZenTap-Setup.exe').resolve()).wait()"
           if (-not (Test-Path $exe)) { throw "not installed" }
           Start-Sleep -Seconds 12
           $running = Get-Process ZenTap -ErrorAction SilentlyContinue
           if (-not $running) { throw "installed program did not start" }
+          # Окно с ошибкой запуска — тоже процесс ZenTap, но без главного окна программы
+          if (-not ($running | Where-Object { $_.MainWindowTitle -like "ZenTap*" })) { throw "program started with an error: $($running.MainWindowTitle)" }
           "installed and running: $($running.Count) processes"
           $running | Stop-Process -Force
       - name: Attach installer to the release

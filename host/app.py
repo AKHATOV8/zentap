@@ -19,7 +19,7 @@ import tkinter.font as tkfont
 import traceback
 from tkinter import filedialog, messagebox
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 import update
 import viewer
@@ -27,11 +27,13 @@ import zentap
 
 MAC = zentap.MAC
 ICONS = Path(__file__).parent / "icons"
-INK, SURFACE, RAISED, LINE = "#0A0B12", "#13151F", "#1E2130", "#2A2E42"
-TEXT, CARD = "#D7DBE6", 400  # CARD — ширина карточки
-ACCENT, HOVER, PRESSED, INDIGO, MUTED, WARN = "#5F62F0", "#7073F5", "#4B4ED0", "#7C7FFF", "#9BA3B7", "#FF9F0A"
+# Оформление — тема Violet (тёмная) с ui.shadcn.com: цвета из её файла тем, размеры сняты со страниц компонентов
+INK, SURFACE, RAISED, LINE = "#030712", "#0B1120", "#1F2937", "#1F2937"
+TEXT, CARD = "#E5E7EB", 400  # CARD — ширина карточки
+ACCENT, HOVER, PRESSED, INDIGO, MUTED, WARN = "#6D28D9", "#7C3AED", "#5B21B6", "#A78BFA", "#9CA3AF", "#FF9F0A"
+RING, DARK, FIELD = "#8B5CF6", "#030712", "#070D1A"  # кольцо фокуса; текст на светлой заливке; фон полей ввода
 FONT = ".AppleSystemUIFont" if MAC else "Segoe UI"
-BAD, MINT, GOOD = "#FF453A", "#5EE6C0", "#1FA97A"  # ошибка, «на связи», заливка кнопки при успехе
+BAD, MINT, GOOD, ROSE = "#FF453A", "#34D399", "#1FA97A", "#F87171"  # ошибка, «на связи», заливка кнопки при успехе
 
 
 def mix(start, end, t):
@@ -214,8 +216,11 @@ class Panel(tk.Canvas):
 class Button(tk.Canvas):
     """Кнопка: работает от мыши и с клавиатуры (Tab, затем пробел или Enter). quiet — второстепенная."""
 
-    def __init__(self, parent, text, action, quiet=False, width=None):
-        self.height, self.colors = (34, (RAISED, LINE, SURFACE)) if quiet else (46, (ACCENT, HOVER, PRESSED))
+    def __init__(self, parent, text, action, quiet=False, width=None, danger=False):
+        self.height, self.colors = (32, (RAISED, "#2A3649", "#172033")) if quiet else (40, (ACCENT, HOVER, PRESSED))
+        self.danger = danger
+        if danger:  # опасное действие: красный текст, заливка появляется только под мышью
+            self.colors = (parent["bg"], mix(parent["bg"], ROSE, 0.14), mix(parent["bg"], ROSE, 0.24))
         super().__init__(parent, bg=parent["bg"], highlightthickness=0, height=self.height, cursor="hand2", takefocus=1)
         if width:
             self.configure(width=width)
@@ -235,9 +240,10 @@ class Button(tk.Canvas):
         self.delete("all")
         focused = self.focus_get() is self
         inset = self.inset  # нажатая кнопка чуть сжимается
-        rounded(self, inset, inset, self.winfo_width() - inset, self.height - inset, self.height * 0.3, self.color, "white" if focused else LINE if self.quiet else None, 2 if focused else 1)
-        font = (FONT, 13) if self.quiet else (FONT, 14, "bold")
-        self.create_text(self.winfo_width() / 2, self.height / 2, text=self.text, fill="white", font=font)
+        rounded(self, inset, inset, self.winfo_width() - inset, self.height - inset, 10, self.color, RING if focused else LINE if self.quiet and not self.danger else None, 2 if focused else 1)
+        light = sum(int(self.color[i:i + 2], 16) for i in (1, 3, 5)) > 420  # на светлой заливке текст тёмный
+        font = (FONT, 13) if self.quiet else (FONT, 13, "bold")
+        self.create_text(self.winfo_width() / 2, self.height / 2, text=self.text, fill=ROSE if self.danger else DARK if light else "#FAFAFA", font=font)
 
     def fade(self, color, inset=0):
         """Плавно меняет цвет кнопки; inset — на сколько точек она сжата."""
@@ -274,38 +280,109 @@ class Switch(tk.Canvas):
             return
         self.delete("all")
         step = self.segment
-        rounded(self, 0, 0, step * len(self.labels) + 4, 32, 10, RAISED, "white" if self.focus_get() is self else LINE)
-        rounded(self, 3 + step * self.at, 3, 1 + step * (self.at + 1), 29, 8, ACCENT, back=RAISED)
+        rounded(self, 0, 0, step * len(self.labels) + 4, 32, 10, RAISED, RING if self.focus_get() is self else None)
+        rounded(self, 3 + step * self.at, 3, 1 + step * (self.at + 1), 29, 8, INK, "#374151", back=RAISED)
         for index, label in enumerate(self.labels):
             active = index == self.selected
-            self.create_text(2 + step * (index + 0.5), 16, text=label, fill="white" if active else MUTED, font=(FONT, 12, "bold" if active else "normal"))
+            self.create_text(2 + step * (index + 0.5), 16, text=label, fill="#FAFAFA" if active else MUTED, font=(FONT, 12, "bold" if active else "normal"))
 
 
-def logo(parent, size):
-    """Знак ZenTap. На Mac рисуется линиями и остаётся чётким на Retina; Windows линии не сглаживает, там картинка."""
+class Toggle(tk.Canvas):
+    """Выключатель-ползунок, как Switch в shadcn/ui; changed(включено) вызывается при смене. Клавиши: Tab, затем пробел."""
+
+    def __init__(self, parent, on, changed):
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, width=44, height=26, cursor="hand2", takefocus=1)
+        self.on, self.changed, self.at = bool(on), changed, float(bool(on))  # at — где сейчас кружок, от 0 до 1
+        for event in ("<Button-1>", "<space>", "<Return>"):
+            self.bind(event, lambda e: self.flip())
+        for event in ("<FocusIn>", "<FocusOut>"):
+            self.bind(event, lambda e: self.after_idle(self.paint))
+        self.paint()
+
+    def flip(self):
+        start, self.on = self.at, not self.on
+        animate(self, 160, lambda t: (setattr(self, "at", start + (self.on - start) * t), self.paint()))
+        self.changed(self.on)
+
+    def paint(self):
+        if not self.winfo_exists():
+            return
+        self.delete("all")
+        track = mix("#374151", ACCENT, self.at)
+        if self.focus_get() is self:
+            rounded(self, 0, 0, 44, 26, 13, self["bg"], RING, 2)
+        rounded(self, 3, 3, 41, 23, 10, track)
+        x = 5 + 18 * self.at
+        rounded(self, x, 5, x + 16, 21, 8, "#F9FAFB", back=track)
+
+
+def draw_logo(canvas, x0, y0, size):
+    """Рисует знак ZenTap на холсте. На Mac — линиями (чётко на Retina); Windows линии не сглаживает, там картинка."""
     if not MAC:
-        label = tk.Label(parent, bg=parent["bg"])
-        label.image = ImageTk.PhotoImage(Image.open(ICONS / "logo.png").resize((size, size), Image.LANCZOS))  # ссылка хранится, иначе Tk сотрёт картинку
-        label.configure(image=label.image)
-        return label
-    canvas = tk.Canvas(parent, width=size, height=size, bg=parent["bg"], highlightthickness=0)
-    center, radius, width = size / 2, size * 0.41, size * 0.118
-    indigo, mint = (124, 127, 255), (94, 230, 192)
+        canvas.logo = ImageTk.PhotoImage(Image.open(ICONS / "logo.png").resize((size, size), Image.LANCZOS))  # ссылка хранится, иначе Tk сотрёт картинку
+        canvas.create_image(x0, y0, image=canvas.logo, anchor="nw")
+        return
+    cx, cy, radius, width = x0 + size / 2, y0 + size / 2, size * 0.41, size * 0.118
+    indigo, mint = (139, 92, 246), (94, 230, 192)
 
-    def color(angle):  # тот же переход, что на иконке: индиго справа сверху, мятный слева снизу
+    def color(angle):  # тот же переход, что на иконке: фиолетовый справа сверху, мятный слева снизу
         x, y = math.cos(math.radians(angle)), math.sin(math.radians(angle))
         t = min(1, max(0, (y * math.cos(math.radians(35)) - x * math.sin(math.radians(35))) / 2 + 0.5))
         return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(indigo, mint))
 
-    box = (center - radius, center - radius, center + radius, center + radius)
+    box = (cx - radius, cy - radius, cx + radius, cy + radius)
     for angle in range(-20, 285, 2):  # углы по часовой стрелке от «3 часов», как в make_icon.py
         canvas.create_arc(*box, start=-angle, extent=-3, style="arc", width=width, outline=color(angle))
     for angle in (-20, 285):
-        x, y = center + radius * math.cos(math.radians(angle)), center + radius * math.sin(math.radians(angle))
+        x, y = cx + radius * math.cos(math.radians(angle)), cy + radius * math.sin(math.radians(angle))
         canvas.create_oval(x - width / 2, y - width / 2, x + width / 2, y + width / 2, fill=color(angle), outline="")
     dot = size * 0.095
-    canvas.create_oval(center - dot, center - dot, center + dot, center + dot, fill="white", outline="")
-    return canvas
+    canvas.create_oval(cx - dot, cy - dot, cx + dot, cy + dot, fill="white", outline="")
+
+
+class Pill(tk.Canvas):
+    """Метка состояния: цветная точка и короткий текст на подложке того же оттенка."""
+
+    def __init__(self, parent, text="", color=MINT):
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, height=26, width=1)
+        self.shown = None
+        self.set(text, color)
+
+    def set(self, text, color=MINT):
+        if (text, color) == self.shown:
+            return
+        self.shown = (text, color)
+        width = tkfont.Font(font=(FONT, 12, "bold")).measure(text) + 34
+        self.configure(width=width)
+        self.delete("all")
+        rounded(self, 0, 0, width, 26, 13, mix(self["bg"], color, 0.16))
+        self.create_oval(11, 10, 17, 16, fill=color, outline="")
+        self.create_text(24, 13, text=text, fill=color, font=(FONT, 12, "bold"), anchor="w")
+
+
+class Header(tk.Canvas):
+    """Шапка главного окна: фиолетовое свечение, знак, название и версия; справа — состояние и «Настройки»."""
+
+    def __init__(self, parent, width, settings):
+        super().__init__(parent, bg=INK, highlightthickness=0, width=width, height=88)
+        small = Image.new("RGB", (width // 4, 22))
+        ink, glow = ImageColor.getrgb(INK), ImageColor.getrgb(ACCENT)
+        for x in range(small.width):  # свечение слева сверху гаснет к середине шапки: справа стоят виджеты с ровным фоном
+            for y in range(22):
+                t = max(0, 1 - math.hypot((x * 4 - 110) / 430, (y * 4 + 14) / 112))
+                small.putpixel((x, y), tuple(round(a + (b - a) * 0.5 * t * t) for a, b in zip(ink, glow)))
+        self.glow = ImageTk.PhotoImage(small.resize((width, 88), Image.BICUBIC))
+        self.create_image(0, 0, image=self.glow, anchor="nw")
+        draw_logo(self, 28, 24, 40)
+        title = self.create_text(80, 44, text="ZenTap", fill="white", font=(FONT, 21, "bold"), anchor="w")
+        x = self.bbox(title)[2] + 12
+        badge = tkfont.Font(font=(FONT, 11, "bold")).measure(update.VERSION) + 18
+        rounded(self, x, 33, x + badge, 55, 11, "#1D1640", back="#150F33")
+        self.create_text(x + badge / 2, 44, text=update.VERSION, fill=INDIGO, font=(FONT, 11, "bold"))
+        self.button = Button(self, "Настройки", settings, quiet=True, width=112)
+        self.create_window(width - 28, 44, window=self.button, anchor="e")
+        self.state = Pill(self, "Готов к подключению")
+        self.create_window(width - 28 - 112 - 12, 44, window=self.state, anchor="e")
 
 
 def notice(parent, mark, title, text, yes, no=None, badge=None, color=None):
@@ -313,7 +390,7 @@ def notice(parent, mark, title, text, yes, no=None, badge=None, color=None):
     color = color or INDIGO
     window = tk.Toplevel(parent)
     window.title("ZenTap")
-    window.configure(bg=SURFACE, padx=28, pady=24)
+    window.configure(bg=SURFACE, padx=24, pady=24)
     window.resizable(False, False)
     window.transient(parent)
     answer = []
@@ -322,22 +399,27 @@ def notice(parent, mark, title, text, yes, no=None, badge=None, color=None):
         answer.append(ok)
         window.destroy()
 
-    icon = tk.Canvas(window, width=72, height=72, bg=SURFACE, highlightthickness=0)
-    icon.pack()
-    rounded(icon, 2, 2, 70, 70, 34, mix(SURFACE, color, 0.22), color, back=SURFACE)
-    icon.create_text(36, 35, text=mark, fill=color, font=(FONT, 28, "bold"))
-    tk.Label(window, text=title, bg=SURFACE, fg="white", font=(FONT, 19, "bold"), wraplength=340, justify="center").pack(pady=(14, 0))
+    head = tk.Frame(window, bg=SURFACE)
+    head.pack(fill="x")
+    icon = tk.Canvas(head, width=48, height=48, bg=SURFACE, highlightthickness=0)
+    icon.pack(side="left", padx=(0, 14))
+    rounded(icon, 0, 0, 48, 48, 13, mix(SURFACE, color, 0.24))
+    icon.create_text(24, 23, text=mark, fill=color, font=(FONT, 20, "bold"))
+    words = tk.Frame(head, bg=SURFACE)
+    words.pack(side="left", fill="x")
+    tk.Label(words, text=title, bg=SURFACE, fg="white", font=(FONT, 16, "bold"), wraplength=280, justify="left").pack(anchor="w")
     if badge:
-        width = tkfont.Font(font=(FONT, 12, "bold")).measure(badge) + 26
-        pill = tk.Canvas(window, width=width, height=26, bg=SURFACE, highlightthickness=0)
-        pill.pack(pady=(10, 0))
-        rounded(pill, 0, 0, width, 26, 13, mix(SURFACE, color, 0.22), back=SURFACE)
-        pill.create_text(width / 2, 13, text=badge, fill=color, font=(FONT, 12, "bold"))
-    tk.Label(window, text=text, bg=SURFACE, fg=TEXT, font=(FONT, 13), wraplength=340, justify="center").pack(pady=(12, 20))
-    main = Button(window, yes, lambda: close(True), width=340)
-    main.pack()
+        Pill(words, badge, color).pack(anchor="w", pady=(6, 0))
+    tk.Label(window, text=text, bg=SURFACE, fg=MUTED, font=(FONT, 13), wraplength=344, justify="left").pack(anchor="w", pady=(16, 20))
+    buttons = tk.Frame(window, bg=SURFACE)
+    buttons.pack(fill="x")
+    main = Button(buttons, yes, lambda: close(True), width=166 if no else 344)
+    main.pack(side="right")
     if no:
-        Button(window, no, lambda: close(False), quiet=True, width=340).pack(pady=(8, 0))
+        quiet = Button(buttons, no, lambda: close(False), quiet=True, width=166)
+        quiet.height = 40  # в паре кнопки одной высоты
+        quiet.configure(height=40)
+        quiet.pack(side="left")
     window.protocol("WM_DELETE_WINDOW", lambda: close(False))
     window.bind("<Escape>", lambda event: close(False))
     window.update_idletasks()
@@ -358,19 +440,25 @@ class Chat(tk.Frame):
     def __init__(self, parent, send, me="Вы"):
         super().__init__(parent, bg=parent["bg"])
         self.send, self.me = send, me
-        self.log = tk.Text(self, height=4, width=10, wrap="word", state="disabled", bg=RAISED, fg=TEXT, relief="flat", bd=0, highlightthickness=0, font=(FONT, 12), padx=10, pady=8, spacing3=4)
-        self.log.tag_configure("me", foreground=INDIGO, font=(FONT, 12, "bold"))
-        self.log.tag_configure("them", foreground=MINT, font=(FONT, 12, "bold"))
+        self.log = tk.Text(self, height=5, width=10, wrap="word", state="disabled", bg=parent["bg"], fg=TEXT, relief="flat", bd=0, highlightthickness=0, font=(FONT, 13), cursor="arrow")
+        self.log.tag_configure("me", background=ACCENT, foreground="white", justify="right", lmargin1=60, lmargin2=60, spacing1=3, spacing3=3)
+        self.log.tag_configure("them", background=RAISED, foreground="white", rmargin=60, spacing1=3, spacing3=3)
+        self.log.tag_configure("who", foreground=MUTED, font=(FONT, 11), spacing1=6)
+        self.log.tag_configure("mine", justify="right")
+        self.log.tag_configure("hint", foreground=MUTED, font=(FONT, 12))
         self.log.pack(fill="both", expand=True)
-        field = Panel(self, RAISED, 10, 8, LINE)
-        field.pack(fill="x", pady=(8, 0))
-        self.entry = tk.Entry(field.body, font=(FONT, 13), bg=RAISED, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
+        row = tk.Frame(self, bg=parent["bg"])
+        row.pack(fill="x", pady=(10, 0))
+        Button(row, "Отправить", self._send, width=104).pack(side="right", padx=(8, 0))
+        field = Panel(row, FIELD, 10, 10, LINE)
+        field.pack(side="left", fill="x", expand=True)
+        self.entry = tk.Entry(field.body, font=(FONT, 13), bg=FIELD, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
         self.entry.pack(fill="x")
-        self.entry.bind("<FocusIn>", lambda event: field.glow(INDIGO))
+        self.entry.bind("<FocusIn>", lambda event: field.glow(RING))
         self.entry.bind("<FocusOut>", lambda event: field.glow(LINE))
         self.entry.bind("<Return>", self._send)
         self.field = field
-        self.add("", "Напишите сообщение и нажмите Enter.")
+        self.add("", "Здесь можно переписываться с тем, кто подключён.")
 
     def _send(self, event=None):
         text = self.entry.get().strip()[:500]
@@ -382,8 +470,11 @@ class Chat(tk.Frame):
     def add(self, who, text, mine=False):
         self.log.configure(state="normal")
         if who:
-            self.log.insert("end", who + ": ", "me" if mine else "them")
-        self.log.insert("end", text + "\n")
+            self.log.insert("end", who + "\n", ("who", "mine") if mine else "who")
+            self.log.insert("end", f" {text} ", "me" if mine else "them")
+            self.log.insert("end", "\n", "mine" if mine else ())
+        else:
+            self.log.insert("end", text + "\n", "hint")
         self.log.configure(state="disabled")
         self.log.see("end")
         if who and not mine:
@@ -395,21 +486,17 @@ class Main(tk.Tk):
         super().__init__()
         self.title("ZenTap")
         appear(self)
-        self.configure(bg=INK, padx=28, pady=24)
+        self.configure(bg=INK)
         self.session = None
         if not MAC:  # на Mac значок берётся из самого приложения
             self.icon = ImageTk.PhotoImage(Image.open(ICONS / "window.png"))
             self.iconphoto(True, self.icon)
 
-        header = tk.Frame(self, bg=INK)
-        header.grid(row=0, column=0, columnspan=2, pady=(0, 20))
-        logo(header, 60).pack(side="left", padx=(0, 16))
-        tk.Label(header, text="ZenTap", bg=INK, fg="white", font=(FONT, 28, "bold")).pack(anchor="w")
-        tk.Label(header, text=f"Ваш компьютер — под рукой · версия {update.VERSION}", bg=INK, fg=MUTED, font=(FONT, 13)).pack(anchor="w")
-        Button(self, "Настройки", lambda: Settings(self), quiet=True, width=112).grid(row=0, column=1, sticky="ne")
+        self.header = Header(self, 2 * CARD + 76, lambda: Settings(self))
+        self.header.grid(row=0, column=0, columnspan=2)
         left, right = tk.Frame(self, bg=INK), tk.Frame(self, bg=INK)
-        left.grid(row=1, column=0, sticky="n", padx=(0, 16))
-        right.grid(row=1, column=1, sticky="n")
+        left.grid(row=1, column=0, sticky="n", padx=(28, 10), pady=(4, 12))
+        right.grid(row=1, column=1, sticky="n", padx=(10, 28), pady=(4, 12))
 
         _, _, _, password = zentap.credentials(zentap.DATA)
         self.address, self.looked = zentap.lan_address(), time.monotonic()
@@ -419,10 +506,10 @@ class Main(tk.Tk):
         self.id_field = self._value(mine, "ID", number)
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password))
         choice = tk.Frame(mine, bg=SURFACE)
-        choice.pack(fill="x", pady=(10, 0))
+        choice.pack(fill="x", pady=(14, 0))
         tk.Label(choice, text="Длина пароля", bg=SURFACE, fg=MUTED, font=(FONT, 13)).pack(side="left")
         Switch(choice, ("4 цифры", "6 цифр"), 0 if len(password) == 4 else 1, lambda strong: self.show_password(zentap.new_password(zentap.DATA, strong))).pack(side="right")
-        self._note(mine, "Введите эти ID и пароль в ZenTap на iPhone или втором компьютере. Оба устройства должны быть в одной сети Wi-Fi.", TEXT).pack(anchor="w", pady=(14, 0))
+        self._note(mine, "Введите эти ID и пароль в ZenTap на iPhone или втором компьютере. Оба устройства должны быть в одной сети Wi-Fi.").pack(anchor="w", pady=(14, 0))
         self._note(mine, "Никому их не показывайте: они дают полный доступ к этому компьютеру. Смена длины создаёт новый пароль и отключает все устройства.").pack(anchor="w", pady=(8, 0))
         self.warning = self._note(mine, "", WARN)
         self.warning.configure(cursor="hand2", font=(FONT, 12, "bold"))
@@ -435,17 +522,15 @@ class Main(tk.Tk):
         threading.Thread(target=self._look_for_update, daemon=True).start()
 
         # Кто сейчас управляет этим компьютером: видно всегда, отключить можно в любую секунду
-        guests = self._card(left, "Сейчас управляют этим компьютером")
+        guests = self._card(left, "Сейчас подключено")
         self.guests_card = guests.master
         self.guest_rows = tk.Frame(guests, bg=SURFACE)
         self.guest_rows.pack(fill="x")
-        self._note(guests, "Пока вы сами двигаете мышью, управляете только вы. «Запретить вход» не пустит устройство, пока ZenTap не перезапустят.").pack(anchor="w", pady=(4, 10))
-        self.chat = Chat(guests, lambda text: self._order({"say": text}))
-        self.chat.pack(fill="x")
+        self._note(guests, "Пока вы сами двигаете мышью, управляете только вы. «Запретить вход» не пустит устройство, пока ZenTap не перезапустят.").pack(anchor="w", pady=(4, 0))
         self.guests_card.pack_forget()
 
         other = self._card(right, "Управлять другим компьютером")
-        self.id_entry = self._entry(other, "ID")
+        self.id_entry = self._entry(other, "ID компьютера")
         self.password_entry = self._entry(other, "Пароль")
         self.id_entry.bind("<Return>", lambda event: self.password_entry.focus_set())
         self.password_entry.bind("<Return>", lambda event: self.connect())
@@ -457,6 +542,12 @@ class Main(tk.Tk):
         self._show_recent()
 
         self._note(other, "В окне управления мышь и клавиатура работают как на своём компьютере. Чтобы отключиться, закройте окно.").pack(anchor="w", pady=(14, 0))
+
+        talk = self._card(right, "Чат")  # виден, пока кто-то подключён
+        self.chat_card = talk.master
+        self.chat = Chat(talk, lambda text: self._order({"say": text}))
+        self.chat.pack(fill="x")
+        self.chat_card.pack_forget()
 
         # Через эту связь приём подключений спрашивает, пускать ли новое устройство
         self.control, self.link, self.asks = socket.create_server(("127.0.0.1", 0)), None, queue.SimpleQueue()
@@ -471,28 +562,37 @@ class Main(tk.Tk):
         self.resizable(False, False)
 
     def _card(self, parent, title):
-        panel = Panel(parent, SURFACE, 18, 20, LINE, width=CARD)
+        panel = Panel(parent, SURFACE, 14, 20, LINE, width=CARD)
         panel.pack(pady=(0, 16))
-        tk.Label(panel.body, text=title.upper(), bg=SURFACE, fg=MUTED, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
+        tk.Label(panel.body, text=title, bg=SURFACE, fg="white", font=(FONT, 15, "bold")).pack(anchor="w", pady=(0, 10))
         return panel.body
 
     def _value(self, parent, title, value):
+        tk.Label(parent, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 12)).pack(anchor="w", pady=(6, 0))
         row = tk.Frame(parent, bg=SURFACE)
-        row.pack(fill="x", pady=1)
-        tk.Label(row, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 14), width=8, anchor="w").pack(side="left")
-        field = tk.Entry(row, font=(FONT, 24, "bold"), width=14, relief="flat", bd=0, readonlybackground=SURFACE, fg="white", highlightthickness=0)
+        row.pack(fill="x")
+        field = tk.Entry(row, font=(FONT, 30, "bold"), width=9, relief="flat", bd=0, readonlybackground=SURFACE, fg="white", highlightthickness=0)
         field.insert(0, value)
         field.configure(state="readonly")  # поле, а не надпись, чтобы значение можно было выделить и скопировать
         field.pack(side="left")
+
+        def copy():
+            self.clipboard_clear()
+            self.clipboard_append(field.get().replace(" ", ""))
+            button.label("Скопировано")
+            self.after(1400, lambda: button.label("Копировать"))
+
+        button = Button(row, "Копировать", copy, quiet=True, width=116)
+        button.pack(side="right")
         return field
 
     def _entry(self, parent, title):
-        tk.Label(parent, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 13)).pack(anchor="w", pady=(8, 4))
-        panel = Panel(parent, RAISED, 12, 11, LINE)
+        tk.Label(parent, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 12)).pack(anchor="w", pady=(8, 6))
+        panel = Panel(parent, FIELD, 10, 10, LINE)
         panel.pack(fill="x")
-        entry = tk.Entry(panel.body, font=(FONT, 17), bg=RAISED, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
+        entry = tk.Entry(panel.body, font=(FONT, 16), bg=FIELD, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
         entry.pack(fill="x")
-        entry.bind("<FocusIn>", lambda event: panel.glow(INDIGO), add=True)
+        entry.bind("<FocusIn>", lambda event: panel.glow(RING), add=True)
         entry.bind("<FocusOut>", lambda event: panel.glow(LINE), add=True)
         entry.panel = panel
         return entry
@@ -528,9 +628,9 @@ class Main(tk.Tk):
             row.destroy()
         recent = zentap.load_json(zentap.DATA / "recent.json", [])
         if recent:
-            tk.Label(self.recent_box, text="Недавние", bg=SURFACE, fg=MUTED, font=(FONT, 12)).pack(side="left", pady=(12, 0))
+            tk.Label(self.recent_box, text="Недавние", bg=SURFACE, fg=MUTED, font=(FONT, 12)).pack(anchor="w", pady=(16, 2))
         for entry in recent[:3]:
-            Button(self.recent_box, entry["id"], lambda entry=entry: self.connect(entry["id"], entry["token"]), quiet=True, width=9 * len(entry["id"]) + 24).pack(side="right", padx=(6, 0), pady=(12, 0))
+            Button(self.recent_box, entry["id"], lambda entry=entry: self.connect(entry["id"], entry["token"]), quiet=True).pack(fill="x", pady=(6, 0))
 
     def _remember(self, session, keep=True):
         """Кладёт компьютер в начало списка недавних (или убирает, если ключ больше не подходит)."""
@@ -590,6 +690,12 @@ class Main(tk.Tk):
             ) if not ok]
             if missing:
                 problems.append(f"Разрешите ZenTap {' и '.join(missing)} в Системных настройках, затем перезапустите его. Нажмите, чтобы открыть настройки.")
+        if problems:
+            self.header.state.set("Нужно внимание", WARN)
+        elif self.guests:
+            self.header.state.set("Подключено: " + ", ".join(guest["name"] for guest in self.guests)[:28], INDIGO)
+        else:
+            self.header.state.set("Готов к подключению")
         if problems:
             self.warning.configure(text="\n".join(problems))
             self.warning.pack(anchor="w", pady=(10, 0))
@@ -669,21 +775,29 @@ class Main(tk.Tk):
         for row in self.guest_rows.winfo_children():
             row.destroy()
         for guest in guests:
-            row = tk.Frame(self.guest_rows, bg=SURFACE)
-            row.pack(fill="x", pady=3)
-            tk.Label(row, text="●", bg=SURFACE, fg=MINT, font=(FONT, 11)).pack(side="left")
-            who = tk.Frame(row, bg=SURFACE)
-            who.pack(side="left", padx=(8, 0))
-            tk.Label(who, text=guest["name"], bg=SURFACE, fg="white", font=(FONT, 14, "bold"), anchor="w").pack(anchor="w")
-            tk.Label(who, text=guest["address"], bg=SURFACE, fg=MUTED, font=(FONT, 11), anchor="w").pack(anchor="w")
+            panel = Panel(self.guest_rows, FIELD, 10, 12, LINE)
+            panel.pack(fill="x", pady=(0, 8))
+            row = panel.body
+            mark = tk.Canvas(row, width=36, height=36, bg=FIELD, highlightthickness=0)
+            mark.pack(side="left")
+            rounded(mark, 0, 0, 36, 36, 10, mix(FIELD, ACCENT, 0.35))
+            rounded(mark, 12, 8, 24, 28, 3, INDIGO, back=mix(FIELD, ACCENT, 0.35))  # условный значок устройства
+            rounded(mark, 14, 10, 22, 24, 1, mix(FIELD, ACCENT, 0.35), back=INDIGO)
+            who = tk.Frame(row, bg=FIELD)
+            who.pack(side="left", padx=(12, 0))
+            tk.Label(who, text=guest["name"], bg=FIELD, fg="white", font=(FONT, 14, "bold"), anchor="w").pack(anchor="w")
+            tk.Label(who, text=guest["address"], bg=FIELD, fg=MUTED, font=(FONT, 12), anchor="w").pack(anchor="w")
+            Pill(row, "на связи").pack(side="right")
             actions = tk.Frame(self.guest_rows, bg=SURFACE)
-            actions.pack(fill="x", pady=(6, 4))
+            actions.pack(fill="x", pady=(0, 8))
             Button(actions, "Отключить", lambda guest=guest: self._order({"kick": guest["device"]}), quiet=True, width=(CARD - 48) // 2).pack(side="left")
-            Button(actions, "Запретить вход", lambda guest=guest: self._order({"kick": guest["device"], "forbid": True}), quiet=True, width=(CARD - 48) // 2).pack(side="right")
+            Button(actions, "Запретить вход", lambda guest=guest: self._order({"kick": guest["device"], "forbid": True}), quiet=True, danger=True, width=(CARD - 48) // 2).pack(side="right")
         if guests:
             self.guests_card.pack(pady=(0, 16), before=self.mine_card)  # наверху: кто управляет — главное, что должен видеть хозяин
+            self.chat_card.pack(pady=(0, 16))
         else:
             self.guests_card.pack_forget()
+            self.chat_card.pack_forget()
         self.resizable(True, True)  # закреплённое окно само не растёт: отпускаем, подгоняем под содержимое, закрепляем снова
         self.geometry("")
         self.update_idletasks()
@@ -752,7 +866,7 @@ class Main(tk.Tk):
             # Пока ждём, кнопка «дышит», а точки бегут — видно, что программа не зависла
             beat = time.monotonic()
             button.label(("Ждём разрешения" if session.waiting else "Подключаюсь") + "." * (int(beat * 3) % 4))
-            button.paint(mix(PRESSED, INDIGO, 0.5 + 0.5 * math.sin(beat * 4)))
+            button.paint(mix(PRESSED, ACCENT, 0.5 + 0.5 * math.sin(beat * 4)))
             self.after(33, self._wait_for_session)
 
     def quit_app(self):
@@ -805,7 +919,10 @@ class Settings(tk.Toplevel):
         row = tk.Frame(parent, bg=SURFACE)
         row.pack(fill="x", pady=(10, 0))
         tk.Label(row, text=title, bg=SURFACE, fg=TEXT, font=(FONT, 13)).pack(side="left")
-        Switch(row, labels, int(selected), changed, segment).pack(side="right")
+        if labels == ("Выкл", "Вкл"):
+            Toggle(row, selected, changed).pack(side="right")
+        else:
+            Switch(row, labels, int(selected), changed, segment).pack(side="right")
 
     def _set(self, name, value):
         self.values[name] = value

@@ -1,18 +1,22 @@
 import SwiftUI
 
-/// Фирменный стиль ZenTap: чернильный фон, индиго для действий, мятный — «на связи».
+/// Оформление — тема Violet (тёмная) с ui.shadcn.com: почти чёрный синий фон, тонкие рамки, фиолетовая главная кнопка; мятный — «на связи».
 enum Theme {
     static let ink = Color("Ink")
-    static let surface = Color(red: 0.075, green: 0.082, blue: 0.122)
-    static let raised = Color(red: 0.118, green: 0.129, blue: 0.188)
-    static let pressed = Color(red: 0.180, green: 0.196, blue: 0.290)
+    static let surface = Color(red: 0.043, green: 0.067, blue: 0.125)
+    static let raised = Color(red: 0.122, green: 0.161, blue: 0.216)
+    static let pressed = Color(red: 0.165, green: 0.212, blue: 0.286)
     /// Заливка кнопок; белый текст на ней читается с контрастом 4,8:1.
-    static let accent = Color(red: 0.373, green: 0.384, blue: 0.941)
-    static let indigo = Color(red: 0.486, green: 0.498, blue: 1)
-    static let mint = Color(red: 0.369, green: 0.902, blue: 0.753)
-    static let secondaryText = Color(red: 0.608, green: 0.639, blue: 0.718)
-    static let hairline = Color.white.opacity(0.08)
-    static let corner: CGFloat = 14
+    static let accent = Color(red: 0.427, green: 0.157, blue: 0.851)
+    /// Текст на фиолетовой главной кнопке; контраст 6,6:1.
+    static let onAccent = Color(red: 0.976, green: 0.980, blue: 0.984)
+    static let indigo = Color(red: 0.655, green: 0.545, blue: 0.980)
+    static let mint = Color(red: 0.204, green: 0.827, blue: 0.600)
+    /// Фон полей ввода: темнее карточки, чтобы поле читалось как углубление.
+    static let field = Color(red: 0.027, green: 0.051, blue: 0.102)
+    static let secondaryText = Color(red: 0.612, green: 0.639, blue: 0.686)
+    static let hairline = Color(red: 0.122, green: 0.161, blue: 0.216)
+    static let corner: CGFloat = 10
 }
 
 /// Знак ZenTap: незамкнутый круг-энсо и точка касания.
@@ -24,7 +28,7 @@ struct ZenMark: View {
                 Circle()
                     .trim(from: 0, to: 0.847)
                     .stroke(
-                        LinearGradient(colors: [Theme.indigo, Theme.mint], startPoint: .topTrailing, endPoint: .bottomLeading),
+                        LinearGradient(colors: [Theme.indigo, Color(red: 0.369, green: 0.902, blue: 0.753)], startPoint: .topTrailing, endPoint: .bottomLeading),
                         style: StrokeStyle(lineWidth: size * 0.12, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-20))
@@ -68,7 +72,7 @@ private struct KeyFace: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
         content
-            .foregroundStyle(.white)
+            .foregroundStyle(selected ? Theme.onAccent : .white)
             .background(selected ? Theme.accent : isPressed ? Theme.pressed : Theme.raised, in: shape)
             .overlay(shape.strokeBorder(Theme.hairline))
             .scaleEffect(isPressed ? 0.95 : 1)

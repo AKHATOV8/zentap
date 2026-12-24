@@ -1,6 +1,7 @@
 """Запуск: python -m unittest. Мышь и клавиатура подменены, компьютер тест не трогает."""
 import asyncio
 import json
+import os
 import re
 import ssl
 import tempfile
@@ -531,6 +532,15 @@ class UpdateTest(unittest.TestCase):
             with patch.object(update, "_fetch", lambda: answer):
                 self.assertEqual(update.check(), expected)
         self.assertGreater(update.numbers("v9.10.0"), update.numbers("9.9.9"))
+
+
+class UpdateEnvironmentTest(unittest.TestCase):
+    def test_new_version_does_not_inherit_the_old_program_folder(self):
+        import update
+        with patch.dict(os.environ, {"_PYI_APPLICATION_HOME_DIR": "gone", "_PYI_ARCHIVE_FILE": "ZenTap.exe", "_MEIPASS2": "gone", "KEEP": "1"}):
+            fresh = update.fresh_environment()
+        self.assertEqual([name for name in fresh if name.startswith(("_PYI_", "_MEIPASS"))], [])
+        self.assertEqual((fresh["KEEP"], fresh["PYINSTALLER_RESET_ENVIRONMENT"]), ("1", "1"))
 
 
 if __name__ == "__main__":

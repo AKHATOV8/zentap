@@ -2,7 +2,7 @@
 [Setup]
 AppId={{6F3C2B5E-8D41-4C7A-9E0B-2A7D51C3F9A4}
 AppName=ZenTap
-AppVersion=1.5.1
+AppVersion=1.6.0
 AppPublisher=ZenTap
 DefaultDirName={autopf}\ZenTap
 DefaultGroupName=ZenTap

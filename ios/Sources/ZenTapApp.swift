@@ -4,7 +4,7 @@ import SwiftUI
 struct ZenTapApp: App {
     var body: some Scene {
         WindowGroup {
-            RootView().preferredColorScheme(.dark).fontDesign(.rounded).tint(Theme.indigo)
+            RootView().preferredColorScheme(.dark).tint(Theme.indigo)
         }
     }
 }
@@ -83,7 +83,7 @@ struct WelcomeView: View {
                         .background {
                             // Свечение «дышит»; при успехе становится мятным
                             Circle()
-                                .fill((succeeded ? Theme.mint : Theme.accent).opacity(breathing ? 0.6 : 0.35))
+                                .fill((succeeded ? Theme.mint : Theme.indigo).opacity(breathing ? 0.6 : 0.35))
                                 .blur(radius: 44)
                                 .scaleEffect(breathing ? 1.15 : 0.9)
                         }
@@ -99,7 +99,7 @@ struct WelcomeView: View {
                                 .padding(.horizontal, 16)
                                 .frame(minHeight: 44)
                                 .background(Theme.accent, in: .capsule)
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Theme.onAccent)
                         }
                         if !fresh.notes.isEmpty {
                             Text("Что нового: \(fresh.notes)")
@@ -145,7 +145,7 @@ struct WelcomeView: View {
                             if succeeded {
                                 Label("Подключено", systemImage: "checkmark.circle.fill").transition(.scale.combined(with: .opacity))
                             } else if isBusy {
-                                ProgressView().tint(.white).transition(.opacity)
+                                ProgressView().tint(Theme.onAccent).transition(.opacity)
                             } else {
                                 Text("Подключиться").transition(.opacity)
                             }
@@ -154,6 +154,7 @@ struct WelcomeView: View {
                         .frame(maxWidth: .infinity, minHeight: 52)
                     }
                     .buttonStyle(KeyStyle(selected: true))
+                    .shadow(color: Theme.accent.opacity(0.5), radius: 14, y: 6)
                     .overlay {
                         // Успех: кнопка на миг заливается мятным
                         RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
@@ -163,8 +164,8 @@ struct WelcomeView: View {
                     .disabled(isBusy || id.isEmpty || password.isEmpty)
                 }
                 .padding(18)
-                .background(Theme.surface, in: .rect(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.hairline))
+                .background(Theme.surface, in: .rect(cornerRadius: 20, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.hairline))
                 .appearing(shown, delay: 0.08)
                 .sensoryFeedback(.error, trigger: shakes)
                 .sensoryFeedback(.success, trigger: succeeded) { _, new in new }
@@ -189,7 +190,18 @@ struct WelcomeView: View {
         }
         .defaultScrollAnchor(.center)
         .scrollDismissesKeyboard(.interactively)
-        .background(Theme.ink)
+        .background {
+            // Фиолетовое свечение сверху, как в макете; фон под ним — почти чёрный
+            ZStack(alignment: .top) {
+                Theme.ink
+                Ellipse()
+                    .fill(Theme.accent.opacity(0.55))
+                    .frame(width: 420, height: 360)
+                    .blur(radius: 110)
+                    .offset(y: -170)
+            }
+            .ignoresSafeArea()
+        }
     }
 
     private func field(_ title: String, prompt: String, text: Binding<String>, focus field: Field) -> some View {
@@ -202,7 +214,7 @@ struct WelcomeView: View {
                 .focused($focus, equals: field)
                 .padding(.horizontal, 14)
                 .frame(minHeight: 52)
-                .background(Theme.raised, in: .rect(cornerRadius: Theme.corner, style: .continuous))
+                .background(Theme.field, in: .rect(cornerRadius: Theme.corner, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
                         .strokeBorder(failed == field ? Color.red : focus == field ? Theme.indigo : Theme.hairline, lineWidth: focus == field || failed == field ? 1.5 : 1))
@@ -262,41 +274,46 @@ private struct UpdateCard: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "arrow.up.circle.fill")
-                .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(Theme.mint)
-                .frame(width: 76, height: 76)
-                .background(Theme.mint.opacity(0.16), in: .circle)
-                .overlay(Circle().strokeBorder(Theme.mint.opacity(0.5)))
-                .accessibilityHidden(true)
-            Text("Доступно обновление").font(.title2.bold())
-            Text("версия \(fresh.version)")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(Theme.mint)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Theme.mint.opacity(0.16), in: .capsule)
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+                    .background(Theme.accent, in: .rect(cornerRadius: 13, style: .continuous))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Доступно обновление").font(.title3.bold())
+                    Text("версия \(fresh.version)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.indigo)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Theme.accent.opacity(0.25), in: .capsule)
+                }
+            }
             ScrollView {
                 Text((fresh.notes.isEmpty ? "" : "Что нового:\n\(fresh.notes)\n\n") + "У вас версия \(Update.current).")
                     .font(.subheadline)
                     .foregroundStyle(Theme.secondaryText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button {
-                openURL(fresh.page)
-                close()
-            } label: {
-                Text("Скачать").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+            HStack(spacing: 10) {
+                Button(action: close) {
+                    Text("Позже").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .foregroundStyle(.white)
+                .background(Theme.raised, in: .rect(cornerRadius: Theme.corner, style: .continuous))
+                Button {
+                    openURL(fresh.page)
+                    close()
+                } label: {
+                    Text("Скачать").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .foregroundStyle(Theme.onAccent)
+                .background(Theme.accent, in: .rect(cornerRadius: Theme.corner, style: .continuous))
+                .shadow(color: Theme.accent.opacity(0.5), radius: 14, y: 6)
             }
-            .foregroundStyle(.white)
-            .background(Theme.accent, in: .rect(cornerRadius: Theme.corner, style: .continuous))
-            Button(action: close) {
-                Text("Позже").frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .foregroundStyle(Theme.secondaryText)
-            .background(Theme.raised, in: .rect(cornerRadius: Theme.corner, style: .continuous))
         }
         .padding(24)
         .preferredColorScheme(.dark)
@@ -534,6 +551,7 @@ private struct KeysSheet: View {
                             .font(.subheadline)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
+                            .foregroundStyle(line.mine ? Theme.onAccent : .white)
                             .background(line.mine ? Theme.accent : Theme.raised, in: .rect(cornerRadius: 14, style: .continuous))
                             .frame(maxWidth: .infinity, alignment: line.mine ? .trailing : .leading)
                             .transition(.scale(scale: 0.9, anchor: line.mine ? .bottomTrailing : .bottomLeading).combined(with: .opacity))
@@ -572,7 +590,7 @@ private struct KeysSheet: View {
                     Toggle(isOn: Binding(get: { connection.soundOn }, set: { connection.setSound($0) })) {
                         Label("Слушать компьютер", systemImage: connection.soundOn ? "speaker.wave.2.fill" : "speaker.slash")
                     }
-                    .tint(Theme.accent)
+                    .tint(Theme.mint)
                     .frame(minHeight: 44)
                     Text("Всё, что играет на компьютере, слышно на телефоне. Сам компьютер при этом звучать не перестаёт.")
                         .font(.footnote)

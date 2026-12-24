@@ -8,7 +8,7 @@ import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.5.1"  # меняет release.command — вручную не править
+VERSION = "1.6.0"  # меняет release.command — вручную не править
 HOME = "https://github.com/AKHATOV8/zentap/"
 LATEST = "https://api.github.com/repos/AKHATOV8/zentap/releases/latest"
 FILE = "ZenTap.dmg" if sys.platform == "darwin" else "ZenTap-Setup.exe"
@@ -113,6 +113,15 @@ if exist "%LOCALAPPDATA%\\Programs\\ZenTap\\ZenTap.exe" (start "" "%LOCALAPPDATA
 """
 
 
+def fresh_environment():
+    """Окружение для запуска новой версии без служебных переменных собранной программы.
+
+    С ними новая ZenTap.exe считает себя частью старой и ищет свои файлы в её временной папке,
+    уже удалённой: «Failed to load Python DLL».
+    """
+    return {name: value for name, value in os.environ.items() if not name.upper().startswith(("_PYI_", "_MEIPASS"))} | {"PYINSTALLER_RESET_ENVIRONMENT": "1"}
+
+
 def launch(ready, pid=None, reopen=True):
     """Запускает замену программы; сразу после этого программа должна закрыться — замена её ждёт.
 
@@ -134,4 +143,4 @@ def launch(ready, pid=None, reopen=True):
         return subprocess.Popen(["/bin/sh", str(script), str(pid or os.getpid()), str(ready), "open" if reopen else "stay"], start_new_session=True)
     script = folder / "swap.bat"
     script.write_text(WINDOWS_SWAP, encoding="ascii")
-    return subprocess.Popen(["cmd", "/c", str(script), str(ready), sys.executable], creationflags=subprocess.CREATE_NO_WINDOW)
+    return subprocess.Popen(["cmd", "/c", str(script), str(ready), sys.executable], env=fresh_environment(), creationflags=subprocess.CREATE_NO_WINDOW)
