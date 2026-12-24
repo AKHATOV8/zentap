@@ -458,12 +458,57 @@ async def _send_sound(ws, screen):
         screen.on_audio = None
 
 
+async def _obey(ws, command, name, view_only, screen, control, ready, incoming, sending, sound, chatted):
+    """Выполняет одну команду устройства; возвращает то, что помнится между командами."""
+    if command["t"] == "ready":
+        ready.set()
+    elif command["t"] == "answer":
+        access.answer(command["id"], command["ok"])
+    elif command["t"] == "audio":  # слушать можно и в режиме «только просмотр»
+        if sound:
+            sound.cancel()
+            sound = None
+        if not hasattr(screen, "on_audio"):
+            await ws.send('"no-audio"')  # этот компьютер не умеет снимать свой звук
+        elif command.get("on"):
+            sound = asyncio.create_task(_send_sound(ws, screen))
+    elif command["t"] == "chat":  # переписываться можно и в режиме «только просмотр»
+        # не чаще раза в секунду: каждое сообщение выводит окно хозяина вперёд
+        if access.on_chat and time.monotonic() - chatted >= 1 and (text := str(command.get("s", "")).strip()[:500]):
+            chatted = time.monotonic()
+            access.on_chat(name, text)
+    elif view_only:
+        pass
+    elif command["t"] == "clip":
+        clipboard.write(str(command["s"])[:CLIP_LIMIT])
+        access.clip_state = clipboard.state()  # своё же изменение обратно не рассылаем
+    elif command["t"] == "file":
+        if incoming:
+            incoming.cancel()
+        incoming = None
+        incoming = Incoming(SAVE, command["name"], int(command["size"]))
+    elif command["t"] == "data":
+        incoming.feed(base64.b64decode(command["d"]))
+    elif command["t"] == "fetch":
+        if not sending or sending.done():  # вторая отправка вперемешку с первой испортила бы файл
+            sending = asyncio.create_task(send_files(ws, access.copied))
+    elif owner.active:
+        control.release()  # хозяин главнее: пока он работает сам, чужие мышь и клавиатура не действуют
+    else:
+        control.handle(command)
+    if incoming and incoming.left == 0:
+        await ws.send(json.dumps({"saved": incoming.target.name}))
+        incoming = None
+    return incoming, sending, sound, chatted
+
+
 async def client(ws):
     print("Телефон подключился:", ws.remote_address[0])
     loop = asyncio.get_running_loop()
     # Один поток на подключение: захват экрана Windows привязан к потоку.
     worker = ThreadPoolExecutor(1)
     screen = sender = control = incoming = sending = sound = granted = None
+    chatted = 0.0  # когда это устройство последний раз писало в чат
     try:
         headers = ws.request.headers
         name = unquote(headers.get("X-Name", ""))[:40] or ws.remote_address[0]
@@ -489,42 +534,11 @@ async def client(ws):
         ready.set()
         sender = asyncio.create_task(_send_screen(ws, screen, control, ready, worker, quality))
         async for message in ws:
-            command = json.loads(message)
-            if command["t"] == "ready":
-                ready.set()
-            elif command["t"] == "answer":
-                access.answer(command["id"], command["ok"])
-            elif command["t"] == "audio":  # слушать можно и в режиме «только просмотр»
-                if sound:
-                    sound.cancel()
-                    sound = None
-                if not hasattr(screen, "on_audio"):
-                    await ws.send('"no-audio"')  # этот компьютер не умеет снимать свой звук
-                elif command.get("on"):
-                    sound = asyncio.create_task(_send_sound(ws, screen))
-            elif command["t"] == "chat":  # переписываться можно и в режиме «только просмотр»
-                if access.on_chat and (text := str(command.get("s", "")).strip()[:500]):
-                    access.on_chat(name, text)
-            elif view_only:
-                continue
-            elif command["t"] == "clip":
-                clipboard.write(str(command["s"])[:CLIP_LIMIT])
-                access.clip_state = clipboard.state()  # своё же изменение обратно не рассылаем
-            elif command["t"] == "file":
-                if incoming:
-                    incoming.cancel()
-                incoming = Incoming(SAVE, command["name"], int(command["size"]))
-            elif command["t"] == "data":
-                incoming.feed(base64.b64decode(command["d"]))
-            elif command["t"] == "fetch":
-                sending = asyncio.create_task(send_files(ws, access.copied))
-            elif owner.active:
-                control.release()  # хозяин главнее: пока он работает сам, чужие мышь и клавиатура не действуют
-            else:
-                control.handle(command)
-            if incoming and incoming.left == 0:
-                await ws.send(json.dumps({"saved": incoming.target.name}))
-                incoming = None
+            try:
+                incoming, sending, sound, chatted = await _obey(ws, json.loads(message), name, view_only, screen, control, ready, incoming, sending, sound, chatted)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                # команда, которой эта версия не знает, или испорченная: пропускаем, связь из-за неё не рвём
+                traceback.print_exc()
     except ConnectionClosed:
         pass
     finally:
@@ -550,20 +564,23 @@ def check_token(token, clock=time.monotonic):
     сначала на 5 минут, затем вдвое дольше, но не больше часа. Верный вход всё обнуляет."""
     # shortcut: пароль из 4 цифр при таком темпе перебирают в среднем за полтора месяца — годится для домашней сети, не для интернета
     expected = f"Bearer {token}".encode()
-    failures, locked_until, pause = 0, 0, 300
+    seen = {}  # адрес → [неверных подряд, закрыто до, следующая пауза]: чужой адрес не закрывает вход хозяину
 
     def check(connection, request):
-        nonlocal failures, locked_until, pause
-        # shortcut: блокировка общая, поэтому чужой в сети может закрыть вход и хозяину; считать по адресам, если это станет мешать
-        if clock() < locked_until:
+        # shortcut: с тысяч разных адресов пароль всё же переберут; из интернета незнакомое устройство и тогда ждёт «Разрешить»
+        if len(seen) > 10_000:
+            seen.clear()
+        address = connection.remote_address[0]
+        entry = seen.setdefault(address, [0, 0, 300])
+        if clock() < entry[1]:
             return connection.respond(HTTPStatus.TOO_MANY_REQUESTS, "too many attempts\n")
         given = request.headers.get("Authorization", "").encode()
         if not hmac.compare_digest(given, expected):
-            failures += 1
-            if failures >= 5:
-                failures, locked_until, pause = 0, clock() + pause, min(pause * 2, 3600)
+            entry[0] += 1
+            if entry[0] >= 5:
+                entry[:] = 0, clock() + entry[2], min(entry[2] * 2, 3600)
             return connection.respond(HTTPStatus.UNAUTHORIZED, "unauthorized\n")
-        failures, pause = 0, 300
+        del seen[address]
 
     return check
 
@@ -621,7 +638,9 @@ def computer_id(address):
         return 10_000_000 + b * 65536 + c * 256 + d
     if a == 172 and 16 <= b <= 31:
         return 30_000_000 + (b - 16) * 65536 + c * 256 + d
-    return int(ipaddress.IPv4Address(address))
+    number = int(ipaddress.IPv4Address(address))
+    # короче 9 цифр такой ID спутали бы с домашним адресом, поэтому сдвигаем его за пределы адресов: всегда 10 цифр
+    return number if number >= 100_000_000 else number + 2**32
 
 
 def id_endpoint(text):
@@ -657,6 +676,8 @@ def public_address():
             if ip.version == 4 and ip.is_global and ip not in FAR:
                 found = str(ip)
             break
+        else:
+            return  # никто не ответил: прежний адрес остаётся
         _public["address"] = found
 
     if time.monotonic() - _public["at"] > 600 or not _public["at"]:
@@ -734,6 +755,8 @@ def id_address(text):
         return str(ipaddress.IPv4Address((172 << 24) + (16 << 16) + number - 30_000_000))
     if len(digits) in (9, 10) and number < 2**32:
         return str(ipaddress.IPv4Address(number))
+    if len(digits) == 10 and number - 2**32 < 100_000_000:
+        return str(ipaddress.IPv4Address(number - 2**32))
     raise ValueError(text)
 
 

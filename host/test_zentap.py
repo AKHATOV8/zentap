@@ -135,11 +135,10 @@ class PasswordTest(unittest.TestCase):
     def test_entry_locks_after_five_wrong_attempts(self):
         now = [0]
         check = zentap.check_token("right", clock=lambda: now[0])
-        connection = MagicMock()
-        connection.respond = lambda status, text: status
-
-        def attempt(token):
-            request = MagicMock()
+        def attempt(token, address="192.168.1.7"):
+            connection, request = MagicMock(), MagicMock()
+            connection.respond = lambda status, text: status
+            connection.remote_address = (address, 5000)
             request.headers = {"Authorization": f"Bearer {token}"}
             return check(connection, request)
 
@@ -147,6 +146,7 @@ class PasswordTest(unittest.TestCase):
         self.assertIsNone(attempt("right"))  # верный вход обнуляет счёт
         self.assertEqual([attempt("wrong") for _ in range(5)], [401] * 5)
         self.assertEqual(attempt("right"), 429)  # закрыто даже для верного пароля
+        self.assertIsNone(attempt("right", "192.168.1.8"))  # но только тому адресу, с которого ошибались
         now[0] = 301
         self.assertEqual([attempt("wrong") for _ in range(5)], [401] * 5)
         now[0] = 301 + 599
@@ -206,7 +206,11 @@ class AddressTest(unittest.TestCase):
 class ViewerTest(unittest.TestCase):
     def test_id_to_address(self):
         self.assertEqual(viewer.address_of("3 232 235 813"), "192.168.1.37")  # ID прежних версий
-        for wrong in ("", "abc", "123", "999 999", "9999 9999", "99999999999"):
+        # адрес в интернете короче 9 цифр нельзя спутать с домашним: ID сдвинут и читается обратно
+        for address in ("5.1.2.3", "1.2.3.4", "84.54.1.1", "192.168.1.37", "10.1.2.3", "172.20.0.9", "100.101.102.103"):
+            self.assertEqual(viewer.address_of(zentap.show_id(zentap.computer_id(address))), address)
+        self.assertEqual(len(str(zentap.computer_id("5.1.2.3"))), 10)
+        for wrong in ("", "abc", "123", "999 999", "9999 9999", "99999999999", "4 394 967 296"):
             with self.assertRaises(ValueError):
                 viewer.address_of(wrong)
 
@@ -257,6 +261,12 @@ class ViewerTest(unittest.TestCase):
                 wrong.join(10)
                 self.assertEqual(wrong.error, "Неверный пароль.")
 
+                # сохранённый ключ уходит только компьютеру с тем же отпечатком
+                stolen = viewer.Session("2130706433", token="saved-key", folder=Path(folder), fingerprint="0" * 64)
+                stolen.start()
+                stolen.join(10)
+                self.assertIn("другой компьютер", stolen.error)
+
                 session = viewer.Session("2130706433", state["password"], folder=Path(folder))
                 session.start()
                 deadline = time.time() + 10
@@ -277,6 +287,7 @@ class ViewerTest(unittest.TestCase):
                 while "(2)" not in session.note and time.time() < deadline:
                     time.sleep(0.05)
                 self.assertEqual((Path(folder) / "saved" / "туда (2).bin").read_bytes(), source.read_bytes())
+                session.send({"t": "key", "k": "клавиша-из-будущей-версии"})  # непонятная команда связь не рвёт
                 session.send({"t": "clip", "s": "текст"})
                 session.send({"t": "pos", "x": 0.1, "y": 0.5})
                 session.send({"t": "down"})
@@ -512,6 +523,7 @@ class LoopTest(unittest.TestCase):
             self.assertIn("этого же компьютера", viewer.impossible("127.0.0.1", []))
             self.assertIn("по кругу", viewer.impossible("192.168.1.9", ["192.168.1.9"]))
             self.assertIsNone(viewer.impossible("192.168.1.9", ["192.168.1.7"]))
+        self.assertIn("этого же компьютера", viewer.impossible("84.54.1.1", [], ["192.168.1.5", "84.54.1.1"]))  # свои адреса без запроса сети
 
 
 class UpdateTest(unittest.TestCase):

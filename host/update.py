@@ -2,13 +2,14 @@
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.9.0"  # меняет release.command — вручную не править
+VERSION = "1.9.1"  # меняет release.command — вручную не править
 HOME = "https://github.com/AKHATOV8/zentap/"
 LATEST = "https://api.github.com/repos/AKHATOV8/zentap/releases/latest"
 FILE = "ZenTap.dmg" if sys.platform == "darwin" else "ZenTap-Setup.exe"
@@ -79,6 +80,8 @@ def prepare(release, app=None):
     На Mac новая программа должна быть подписана той же подписью, что и установленная.
     """
     global _file
+    for old in Path(tempfile.gettempdir()).glob("zentap-update-*"):  # прошлые обновления своё отработали
+        shutil.rmtree(old, ignore_errors=True)
     folder = Path(tempfile.mkdtemp(prefix="zentap-update-"))
     _file = folder / FILE
     if sys.platform == "darwin":

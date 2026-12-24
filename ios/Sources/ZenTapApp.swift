@@ -2,6 +2,10 @@ import SwiftUI
 
 @main
 struct ZenTapApp: App {
+    #if DEBUG
+    init() { Pairing.checkIDs() }
+    #endif
+
     var body: some Scene {
         WindowGroup {
             RootView().preferredColorScheme(.dark).tint(Theme.indigo)

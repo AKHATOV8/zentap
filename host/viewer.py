@@ -51,12 +51,12 @@ def key_command(keysym, char, state, keycode, mac=sys.platform == "darwin"):
     return None
 
 
-def impossible(address, guests):
+def impossible(address, guests, own=None):
     """Почему к этому адресу подключаться нельзя (словами) или None, если можно.
 
-    guests — адреса устройств, которые сейчас управляют этим компьютером.
+    guests — адреса устройств, которые сейчас управляют этим компьютером; own — его собственные адреса.
     """
-    if address in (zentap.lan_address(), "127.0.0.1"):
+    if address in (*(own or [zentap.lan_address()]), "127.0.0.1"):
         return "Такое соединение невозможно: это ID этого же компьютера."
     if address in guests:
         return "Такое соединение невозможно: тот компьютер сейчас сам управляет этим. Подключение по кругу зациклило бы экран."
@@ -70,12 +70,13 @@ class Session(threading.Thread):
     Войти можно паролем или ключом token, сохранённым с прошлого раза.
     """
 
-    def __init__(self, computer_id, password="", token=None, folder=zentap.DATA):
+    def __init__(self, computer_id, password="", token=None, folder=zentap.DATA, fingerprint=None):
         super().__init__(daemon=True)
         self.address, self.port = zentap.id_endpoint(computer_id)
         self.number = int("".join(c for c in computer_id if c.isdigit()))  # ID так, как его ввели
         self.password = "".join(c for c in password.upper() if c.isalnum())
         self.token, self.folder = token, folder
+        self.fingerprint = fingerprint  # отпечаток компьютера, которому принадлежит сохранённый ключ
         self.frame = self.error = self.ask = self._ws = self._loop = None
         self.connected = self.waiting = self.input_blocked = self.view_only = self.refused = False
         self.kicked = False  # хозяин того компьютера сам отключил нас
@@ -95,7 +96,7 @@ class Session(threading.Thread):
             self.refused = refused.response.status_code == 401
             self.error = {
                 401: "Неверный пароль.",
-                429: "Слишком много неверных попыток. Тот компьютер закрыл вход на 5 минут.",
+                429: "Слишком много неверных попыток. Тот компьютер на время закрыл вход: попробуйте позже.",
             }.get(refused.response.status_code, "Компьютер отклонил подключение.")
         except PermissionError:
             self.error = "Подключение не разрешили на том компьютере."
@@ -127,6 +128,9 @@ class Session(threading.Thread):
         tls.check_hostname = False
         tls.verify_flags &= ~ssl.VERIFY_X509_STRICT  # сертификат самоподписанный
         tls.load_verify_locations(cadata=pem)
+        if self.token and fingerprint != self.fingerprint:
+            raise ssl.SSLError("по этому адресу отвечает другой компьютер")  # сохранённый ключ чужому не отдаём
+        self.fingerprint = fingerprint
         self.token = self.token or zentap.proof(self.password, fingerprint)
         headers = {
             "Authorization": f"Bearer {self.token}",

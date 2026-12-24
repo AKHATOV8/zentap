@@ -67,11 +67,23 @@ struct Pairing: Equatable {
         case 8 where (30_000_000..<31_048_576).contains(number):
             return dotted(172 << 24 + 16 << 16 + number - 30_000_000)
         case 9, 10:
-            return number < 1 << 32 ? dotted(number) : nil
+            if number < 1 << 32 { return dotted(number) }
+            // адрес в интернете короче 9 цифр компьютер сдвигает, чтобы его не спутали с домашним
+            return digits.count == 10 && number - 1 << 32 < 100_000_000 ? dotted(number - 1 << 32) : nil
         default:
             return nil
         }
     }
+
+    #if DEBUG
+    /// Самопроверка при запуске отладочной сборки: правила ID те же, что на компьютере (host/test_zentap.py).
+    nonisolated static func checkIDs() {
+        assert(address(fromID: "100 293") == "192.168.1.37" && address(fromID: "3 232 235 813") == "192.168.1.37")
+        assert(address(fromID: "1013 1843") == "10.2.3.3" && address(fromID: "3026 2153") == "172.20.0.9")
+        assert(address(fromID: "4 378 919 427") == "5.1.2.3" && address(fromID: "1 412 825 345") == "84.54.1.1")
+        assert(address(fromID: "9999 9999") == nil && address(fromID: "4 394 967 296") == nil && address(fromID: "123") == nil)
+    }
+    #endif
 
     /// Ключ доступа из пароля. Привязан к сертификату компьютера, поэтому подставной
     /// компьютер не получит ничего, что подошло бы настоящему.

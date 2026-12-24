@@ -42,6 +42,8 @@ final class Connection {
     @ObservationIgnored private var denied = false
     /// Хозяин сам отключил нас посреди работы.
     @ObservationIgnored private var dismissed = false
+    /// Пароль не подошёл: повторять нельзя — после пяти неверных входов компьютер закрывает вход.
+    @ObservationIgnored private var refused = false
 
     struct AccessRequest: Equatable {
         let ask: String
@@ -75,7 +77,8 @@ final class Connection {
     /// Держит связь, пока задачу не отменят; после обрыва подключается снова.
     func run(_ pairing: Pairing) async {
         denied = false
-        while !Task.isCancelled && !denied {
+        refused = false
+        while !Task.isCancelled && !denied && !refused {
             await connect(pairing)
             try? await Task.sleep(for: .seconds(2))
         }
@@ -123,6 +126,7 @@ final class Connection {
                 try? download?.file.close()
                 download = nil
                 denied = dismissed || socket.closeCode.rawValue == 4003 || socket.closeReason == Data("denied".utf8)
+                refused = (socket.response as? HTTPURLResponse)?.statusCode == 401
                 let kicked = dismissed || (denied && state == .connected)  // уже управляли — значит, хозяин отключил сам
                 if !Task.isCancelled { state = .failed(timedOut ? Self.noAnswerText : kicked ? Self.kickedText : Self.explain(error, socket, denied: denied)) }
             }
@@ -331,7 +335,7 @@ final class Connection {
             return "Неверный пароль. Проверьте пароль в окне ZenTap на компьютере и войдите заново."
         }
         if (socket.response as? HTTPURLResponse)?.statusCode == 429 {
-            return "Слишком много неверных попыток. Компьютер закрыл вход на 5 минут."
+            return "Слишком много неверных попыток. Компьютер на время закрыл вход: попробуйте позже."
         }
         if socket.closeCode == .internalServerError {
             return "Компьютер не смог показать экран. Возможно, он спит или заблокирован, либо ZenTap на нём не разрешена «Запись экрана»."

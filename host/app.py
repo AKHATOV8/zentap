@@ -422,7 +422,7 @@ class NavItem(tk.Canvas):
         self.create_text(40, 19, text=self.text, anchor="w", fill="white" if self.on else TEXT, font=(FONT, 13, "bold" if self.on else "normal"))
 
 
-def notice(parent, mark, title, text, yes, no=None, badge=None, color=None):
+def notice(parent, mark, title, text, yes, no=None, badge=None, color=None, careful=False):
     """Наше окно-уведомление вместо системного: значок, заголовок, метка, текст и кнопки. Возвращает True, если нажали главную."""
     color = color or INDIGO
     window = tk.Toplevel(parent)
@@ -465,7 +465,7 @@ def notice(parent, mark, title, text, yes, no=None, badge=None, color=None):
     window.geometry(f"+{max(x, 0)}+{max(y, 0)}")
     appear(window)
     window.lift()
-    main.focus_set()
+    (quiet if careful and no else main).focus_set()  # careful: случайный пробел или Enter не должен ответить «да»
     window.grab_set()
     parent.wait_window(window)
     return bool(answer and answer[0])
@@ -589,6 +589,7 @@ class Main(tk.Tk):
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password), self._refresh_password)
         self._note(mine, "Введите их в ZenTap на iPhone или втором компьютере в той же сети Wi-Fi. Никому не показывайте: они дают полный доступ.").pack(anchor="w", pady=(20, 9))
         self.far = None  # ID для подключения через интернет: через посредника или Tailscale
+        self.network = None  # (адрес, ID через интернет), только что прочитанные в фоне
         self.far_note = self._note(mine, "", INDIGO)
         self.far_note.configure(cursor="hand2")
         self.far_note.bind("<Button-1>", lambda event: self._copy_far())
@@ -688,7 +689,7 @@ class Main(tk.Tk):
         """Что нужно, чтобы ID через интернет работал: зависит от того, как компьютер виден снаружи."""
         if self.far < 10_000_000:  # через посредника
             return ""
-        if ipaddress.ip_address(self.far) in zentap.FAR:
+        if ipaddress.ip_address(zentap.id_address(str(self.far))) in zentap.FAR:
             return ", когда Tailscale включён и на втором устройстве"
         return f", когда на роутере открыт порт {zentap.PORT} на адрес {self.address}"
 
@@ -744,8 +745,9 @@ class Main(tk.Tk):
         for row in self.recent_box.winfo_children():
             row.destroy()
         recent = zentap.load_json(zentap.DATA / "recent.json", [])
+        recent = [entry for entry in recent if entry.get("fp")]  # записи прежних версий без отпечатка: туда входят паролем заново
         for entry in recent[:4]:
-            Button(self.recent_box, entry["id"], lambda entry=entry: self.connect(entry["id"], entry["token"]), quiet=True, width=160).pack(side="left", padx=(0, 10))
+            Button(self.recent_box, entry["id"], lambda entry=entry: self.connect(entry["id"], entry["token"], entry["fp"]), quiet=True, width=160).pack(side="left", padx=(0, 10))
         self.recent_card.pack(anchor="w") if recent else self.recent_card.pack_forget()
 
     def _remember(self, session, keep=True):
@@ -753,7 +755,7 @@ class Main(tk.Tk):
         shown = zentap.show_id(session.number)
         recent = [e for e in zentap.load_json(zentap.DATA / "recent.json", []) if e["id"] != shown]
         # shortcut: рядом с ID хранится ключ входа (не пароль), файл доступен только владельцу; перенести в системную связку ключей, если компьютером пользуются несколько человек
-        zentap.save_json(zentap.DATA / "recent.json", ([{"id": shown, "token": session.token}] if keep else []) + recent[:4])
+        zentap.save_json(zentap.DATA / "recent.json", ([{"id": shown, "token": session.token, "fp": session.fingerprint}] if keep else []) + recent[:4])
         self._show_recent()
 
     def _note(self, parent, text, color=MUTED, wrap=CARD - 44):
@@ -781,16 +783,14 @@ class Main(tk.Tk):
                 continue
             self.lift()
             self.focus_force()
-            ok = notice(self, "?", f"«{ask['name']}» хочет управлять этим компьютером", "Разрешайте, только если это ваше устройство. Пароль оно уже ввело верно.", "Разрешить", "Отклонить", color=MINT)
+            ok = notice(self, "?", f"«{ask['name']}» хочет управлять этим компьютером", "Разрешайте, только если это ваше устройство. Пароль оно уже ввело верно.", "Разрешить", "Отклонить", color=MINT, careful=True)
             self._order({"answer": ask["ask"], "ok": ok})
         if time.monotonic() - self.looked > 5:
             # ID — это адрес в сети: сменили Wi-Fi — он другой. Показываем новый, иначе по старому не войти.
             self.looked = time.monotonic()
-            try:
-                found = zentap.addresses()
-                address, far = zentap.pick_address(found), zentap.internet_id(zentap.DATA, found)
-            except OSError:  # сети сейчас нет вовсе — ждём, пока появится
-                address, far = self.address, self.far
+            threading.Thread(target=self._look_at_network, daemon=True).start()  # в фоне: окно не замирает, если система отвечает долго
+        if self.network:
+            (address, far), self.network = self.network, None
             if far != self.far:
                 self.far = far
                 self._show_far()
@@ -853,6 +853,13 @@ class Main(tk.Tk):
             self.news.pack(anchor="w", pady=(0, 12))
             self.after(600, self._offer_update)  # и один раз говорим об этом заметно, окном
         self.after(500, self._watch)
+
+    def _look_at_network(self):
+        try:  # окно рисует только главный поток, поэтому здесь лишь запоминаем ответ
+            found = zentap.addresses()
+            self.network = zentap.pick_address(found), zentap.internet_id(zentap.DATA, found)
+        except OSError:  # сети сейчас нет вовсе — ждём, пока появится
+            pass
 
     def _offer_update(self):
         """Всплывающее уведомление о новой версии: что нового и кнопка, которая сразу её ставит."""
@@ -964,16 +971,18 @@ class Main(tk.Tk):
         if MAC:
             subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
 
-    def connect(self, computer_id=None, token=None):
+    def connect(self, computer_id=None, token=None, fingerprint=None):
         if self.session:
             return
         try:
-            self.session = viewer.Session(computer_id or self.id_entry.get(), self.password_entry.get(), token)
+            self.session = viewer.Session(computer_id or self.id_entry.get(), self.password_entry.get(), token, fingerprint=fingerprint)
         except ValueError:
             self._say("Проверьте ID: это число из окна ZenTap на другом компьютере.")
             self.id_entry.panel.shake()
             return
-        if reason := viewer.impossible(self.session.address, [guest["address"] for guest in self.guests]):
+        # свои адреса берём уже известные: новый запрос сети без сети упал бы и оставил кнопку нерабочей
+        own = [self.address] + ([zentap.id_address(str(self.far))] if self.far and self.far >= 10_000_000 else [])
+        if reason := viewer.impossible(self.session.address, [guest["address"] for guest in self.guests], own):
             self.session = None
             self._say(reason)
             self.id_entry.panel.shake()
@@ -1234,7 +1243,7 @@ class Viewer(tk.Toplevel):
             hint = "На том компьютере скопирован файл «" + session.remote_files[0] + "» — его можно забрать."
         self.note.configure(text=session.note or hint)
         if session.ask:  # тот компьютер спрашивает уже подключённые устройства, пускать ли новое
-            session.answer(notice(self, "?", f"«{session.ask[1]}» хочет управлять тем компьютером", "Разрешайте, только если это ваше устройство.", "Разрешить", "Отклонить", color=MINT))
+            session.answer(notice(self, "?", f"«{session.ask[1]}» хочет управлять тем компьютером", "Разрешайте, только если это ваше устройство.", "Разрешить", "Отклонить", color=MINT, careful=True))
         if session.is_alive():
             self.after(15, self._tick)
         else:
