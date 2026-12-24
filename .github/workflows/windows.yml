@@ -44,7 +44,6 @@ jobs:
           $running = Get-Process ZenTap -ErrorAction SilentlyContinue
           if (-not $running) { throw "installed program did not start" }
           "installed and running: $($running.Count) processes"
-          Get-Content "$env:USERPROFILE\.zentap\host.log" -ErrorAction SilentlyContinue | Select-Object -First 5
           $running | Stop-Process -Force
       - name: Attach installer to the release
         if: startsWith(github.ref, 'refs/tags/v')
