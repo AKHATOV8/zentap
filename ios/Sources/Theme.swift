@@ -37,6 +37,28 @@ struct ZenMark: View {
     }
 }
 
+/// Знак плавно вращается, пока идёт ожидание; при «Уменьшении движения» стоит на месте.
+struct Spin: ViewModifier {
+    var active = true
+    @State private var turned = false
+    @Environment(\.accessibilityReduceMotion) private var calm
+
+    func body(content: Content) -> some View {
+        content
+            .rotationEffect(.degrees(turned ? 360 : 0))
+            .animation(turned ? .linear(duration: 1.6).repeatForever(autoreverses: false) : .smooth(duration: 0.4), value: turned)
+            .onAppear { turned = active && !calm }
+            .onChange(of: active) { turned = active && !calm }
+    }
+}
+
+extension View {
+    /// Часть экрана всплывает снизу и проявляется; delay задаёт очерёдность частей.
+    func appearing(_ shown: Bool, delay: Double) -> some View {
+        opacity(shown ? 1 : 0).offset(y: shown ? 0 : 18).animation(.smooth(duration: 0.5).delay(delay), value: shown)
+    }
+}
+
 /// Вид клавиши панели: плашка, которая светлеет и чуть сжимается под пальцем.
 private struct KeyFace: ViewModifier {
     var selected = false

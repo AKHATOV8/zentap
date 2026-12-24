@@ -22,10 +22,14 @@ struct RootView: View {
                     self.pairing = nil
                 }
                 .id(pairing.link)
+                .transition(.opacity.combined(with: .scale(scale: 1.05)))
             } else {
                 WelcomeView(connect: use)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
+        .background(Theme.ink.ignoresSafeArea())  // во время перехода по краям не мелькает чёрное
+        .animation(.smooth(duration: 0.45), value: pairing != nil)  // вход и выход — плавный переход, а не скачок
         .onOpenURL { link in
             offered = Pairing(link)
             badLink = offered == nil
@@ -59,6 +63,12 @@ struct WelcomeView: View {
     @State private var problem: String?
     @State private var isBusy = false
     @State private var fresh: Update.Release?
+    @State private var failed: Field?  // поле, из-за которого не вышло подключиться
+    @State private var shakes = 0
+    @State private var succeeded = false
+    @State private var shown = false
+    @State private var breathing = false
+    @Environment(\.accessibilityReduceMotion) private var calm
     @FocusState private var focus: Field?
 
     var body: some View {
@@ -67,7 +77,14 @@ struct WelcomeView: View {
                 VStack(spacing: 14) {
                     ZenMark()
                         .frame(width: 96)
-                        .background { Circle().fill(Theme.accent.opacity(0.45)).blur(radius: 44) }
+                        .modifier(Spin(active: isBusy))  // пока подключаемся, знак вращается
+                        .background {
+                            // Свечение «дышит»; при успехе становится мятным
+                            Circle()
+                                .fill((succeeded ? Theme.mint : Theme.accent).opacity(breathing ? 0.6 : 0.35))
+                                .blur(radius: 44)
+                                .scaleEffect(breathing ? 1.15 : 0.9)
+                        }
                     Text("ZenTap").font(.largeTitle.weight(.bold))
                     Text("Ваш компьютер — под пальцем")
                         .font(.title3)
@@ -86,11 +103,16 @@ struct WelcomeView: View {
                         Text("Версия \(Update.current)").font(.footnote).foregroundStyle(Theme.secondaryText)
                     }
                 }
-                .task { fresh = await Update.latest() }
+                .task {
+                    let found = await Update.latest()
+                    withAnimation(.smooth) { fresh = found }
+                }
+                .appearing(shown, delay: 0)
 
                 VStack(alignment: .leading, spacing: 16) {
                     field("ID компьютера", prompt: "123 456", text: $id, focus: .id)
                         .keyboardType(.numberPad)
+                        .onChange(of: id) { failed = nil }  // начали исправлять — красный уходит
                     field("Пароль", prompt: "1234", text: $password, focus: .password)
                         .keyboardType(.numberPad)
                         .submitLabel(.go)
@@ -99,29 +121,54 @@ struct WelcomeView: View {
                         Label(problem, systemImage: "exclamationmark.circle.fill")
                             .font(.footnote)
                             .foregroundStyle(.orange)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                     Button(action: enter) {
                         Group {
-                            if isBusy { ProgressView().tint(.white) } else { Text("Подключиться") }
+                            if succeeded {
+                                Label("Подключено", systemImage: "checkmark.circle.fill").transition(.scale.combined(with: .opacity))
+                            } else if isBusy {
+                                ProgressView().tint(.white).transition(.opacity)
+                            } else {
+                                Text("Подключиться").transition(.opacity)
+                            }
                         }
                         .font(.headline)
                         .frame(maxWidth: .infinity, minHeight: 52)
                     }
                     .buttonStyle(KeyStyle(selected: true))
+                    .overlay {
+                        // Успех: кнопка на миг заливается мятным
+                        RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
+                            .fill(Theme.mint.opacity(succeeded ? 0.55 : 0))
+                            .allowsHitTesting(false)
+                    }
                     .disabled(isBusy || id.isEmpty || password.isEmpty)
                 }
                 .padding(18)
                 .background(Theme.surface, in: .rect(cornerRadius: 22, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.hairline))
+                .appearing(shown, delay: 0.08)
+                .sensoryFeedback(.error, trigger: shakes)
+                .sensoryFeedback(.success, trigger: succeeded) { _, new in new }
+                .sensoryFeedback(.selection, trigger: focus)
 
                 Text("ID и пароль показывает ZenTap на компьютере. Телефон и компьютер должны быть в одной сети Wi-Fi. Можно и просто навести «Камеру» на QR-код.")
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .multilineTextAlignment(.center)
+                    .appearing(shown, delay: 0.16)
             }
             .padding(24)
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
+        }
+        .onAppear {
+            // Экран собирается по частям, свечение знака начинает «дышать»
+            withAnimation(calm ? nil : .smooth(duration: 0.5)) { shown = true }
+            if !calm {
+                withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) { breathing = true }
+            }
         }
         .defaultScrollAnchor(.center)
         .scrollDismissesKeyboard(.interactively)
@@ -129,7 +176,8 @@ struct WelcomeView: View {
     }
 
     private func field(_ title: String, prompt: String, text: Binding<String>, focus field: Field) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let still = calm
+        return VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.secondaryText)
             TextField(title, text: text, prompt: Text(prompt).foregroundStyle(Theme.secondaryText.opacity(0.5)))
                 .font(.title3.monospaced())
@@ -140,22 +188,52 @@ struct WelcomeView: View {
                 .background(Theme.raised, in: .rect(cornerRadius: Theme.corner, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
-                        .strokeBorder(focus == field ? Theme.indigo : Theme.hairline))
+                        .strokeBorder(failed == field ? Color.red : focus == field ? Theme.indigo : Theme.hairline, lineWidth: focus == field || failed == field ? 1.5 : 1))
+                // Поле в работе мягко светится; свет перетекает из ID в пароль
+                .shadow(color: failed == field ? Color.red.opacity(0.45) : focus == field ? Theme.indigo.opacity(0.45) : .clear, radius: 12)
+                .animation(.easeOut(duration: 0.22), value: focus)
+                .animation(.easeOut(duration: 0.22), value: failed)
+                // Ошибка: поле вздрагивает
+                .keyframeAnimator(initialValue: CGFloat.zero, trigger: failed == field ? shakes : 0) { view, x in
+                    view.offset(x: still ? 0 : x)
+                } keyframes: { _ in
+                    KeyframeTrack {
+                        CubicKeyframe(10, duration: 0.07)
+                        CubicKeyframe(-8, duration: 0.08)
+                        CubicKeyframe(6, duration: 0.08)
+                        CubicKeyframe(-3, duration: 0.08)
+                        CubicKeyframe(0, duration: 0.08)
+                    }
+                }
         }
     }
 
     private func enter() {
         guard !isBusy, !id.isEmpty, !password.isEmpty else { return }
         focus = nil
-        problem = nil
-        isBusy = true
+        withAnimation(.smooth(duration: 0.25)) {
+            problem = nil
+            failed = nil
+            isBusy = true
+        }
         Task {
-            switch await Pairing.enter(id: id, password: password) {
-            case .success(let pairing): connect(pairing)
-            case .failure(.badID): problem = "Проверьте ID: это число из окна ZenTap на компьютере."
-            case .failure(.unreachable): problem = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети Wi-Fi."
+            let result = await Pairing.enter(id: id, password: password)
+            switch result {
+            case .success(let pairing):
+                // Успех: мятная вспышка и галочка, и только потом открывается экран компьютера
+                withAnimation(.smooth(duration: 0.3)) { succeeded = true }
+                try? await Task.sleep(for: .seconds(0.55))
+                connect(pairing)
+            case .failure(let reason):
+                withAnimation(.smooth(duration: 0.25)) {
+                    problem = reason == .badID
+                        ? "Проверьте ID: это число из окна ZenTap на компьютере."
+                        : "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети Wi-Fi."
+                    failed = .id
+                    isBusy = false
+                }
+                shakes += 1
             }
-            isBusy = false
         }
     }
 }
@@ -180,6 +258,15 @@ struct RemoteScreen: View {
         }
         .background(Theme.ink)
         .animation(.easeOut(duration: 0.25), value: showsName)
+        .animation(.smooth(duration: 0.35), value: connection.state)  // «подключаюсь», ошибка и экран сменяют друг друга плавно
+        .animation(.smooth(duration: 0.3), value: connection.inputBlocked)
+        .sensoryFeedback(trigger: connection.state) { _, new in
+            switch new {
+            case .connected: .success
+            case .failed: .error
+            default: nil
+            }
+        }
         .task(id: connection.state) {
             showsName = connection.state == .connected
             try? await Task.sleep(for: .seconds(2.5))
@@ -266,6 +353,7 @@ struct RemoteScreen: View {
         case .failed(let reason):
             VStack(spacing: 18) {
                 Image(systemName: "wifi.exclamationmark")
+                    .symbolEffect(.bounce, value: reason)
                     .font(.title)
                     .foregroundStyle(Theme.indigo)
                     .frame(width: 72, height: 72)
@@ -281,18 +369,20 @@ struct RemoteScreen: View {
             }
             .padding(28)
             .frame(maxWidth: 420)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
         default:
             VStack(spacing: 18) {
-                ZenMark().frame(width: 56).opacity(0.9)
-                ProgressView()
+                ZenMark().frame(width: 56).opacity(0.9).modifier(Spin())
                 Text(connection.state == .waiting
                     ? "Ждём разрешения. Нажмите «Разрешить» в ZenTap на компьютере или на телефоне его хозяина."
                     : "Подключаюсь к «\(pairing.name)»…")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(Theme.secondaryText)
                     .padding(.horizontal, 28)
+                    .contentTransition(.opacity)
             }
             .accessibilityElement(children: .combine)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
     }
 

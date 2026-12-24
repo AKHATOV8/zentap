@@ -18,7 +18,7 @@ import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 import update
 import viewer
@@ -30,6 +30,42 @@ INK, SURFACE, RAISED, LINE = "#0A0B12", "#13151F", "#1E2130", "#2A2E42"
 TEXT, CARD = "#D7DBE6", 400  # CARD — ширина карточки
 ACCENT, HOVER, PRESSED, INDIGO, MUTED, WARN = "#5F62F0", "#7073F5", "#4B4ED0", "#7C7FFF", "#9BA3B7", "#FF9F0A"
 FONT = ".AppleSystemUIFont" if MAC else "Segoe UI"
+BAD, MINT, GOOD = "#FF453A", "#5EE6C0", "#1FA97A"  # ошибка, «на связи», заливка кнопки при успехе
+
+
+def mix(start, end, t):
+    """Цвет между двумя цветами вида #RRGGBB: t = 0 — первый, 1 — второй."""
+    a, b = (tuple(int(color[i : i + 2], 16) for i in (1, 3, 5)) for color in (start, end))
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def animate(widget, ms, step, done=None, key="main"):
+    """Плавно ведёт step(t) от 0 до 1 за ms миллисекунд: быстро в начале, мягко в конце.
+
+    Новое движение с тем же key обрывает прежнее, чтобы два эффекта не дёргали одно и то же.
+    shortcut: настройку системы «Уменьшить движение» не читаем; учесть, если эффекты кому-то мешают.
+    """
+    runs = widget.__dict__.setdefault("runs", {})
+    mine = runs[key] = runs.get(key, 0) + 1
+    start = time.monotonic()
+
+    def tick():
+        if not widget.winfo_exists() or runs[key] != mine:
+            return
+        t = min(1, (time.monotonic() - start) * 1000 / ms)
+        step(1 - (1 - t) ** 3)
+        if t < 1:
+            widget.after(16, tick)
+        elif done:
+            done()
+
+    tick()
+
+
+def appear(window):
+    """Окно проявляется из прозрачного, а не выскакивает."""
+    window.attributes("-alpha", 0)
+    window.after(60, lambda: animate(window, 220, lambda t: window.attributes("-alpha", t), key="appear"))
 
 
 def run_host(port):
@@ -90,8 +126,29 @@ def autostart(enable=None):
     return enable
 
 
-def rounded(canvas, x1, y1, x2, y2, radius, fill, outline=None, width=1, tags=()):
-    """Скруглённый прямоугольник из кругов и прямоугольников: их Tk сглаживает, а многоугольники — нет."""
+_shapes = {}  # готовые сглаженные фигуры для Windows
+
+
+def rounded(canvas, x1, y1, x2, y2, radius, fill, outline=None, width=1, tags=(), back=None):
+    """Скруглённый прямоугольник. back — цвет под фигурой, если это не фон самого холста."""
+    if not MAC:  # Windows фигуры Tk не сглаживает («лесенка» на углах): рисуем вчетверо крупнее и уменьшаем
+        w, h = round(x2 - x1), round(y2 - y1)
+        if w < 2 or h < 2:
+            return
+        key = (w, h, radius, fill, outline, width, back or canvas["bg"])
+        if key not in _shapes:
+            if len(_shapes) > 400:
+                _shapes.clear()
+            big = Image.new("RGB", (w * 4, h * 4), key[-1])
+            draw = ImageDraw.Draw(big)
+            draw.rounded_rectangle((0, 0, w * 4 - 1, h * 4 - 1), radius * 4, fill=outline or fill)
+            if outline and outline != fill:
+                draw.rounded_rectangle((width * 4, width * 4, (w - width) * 4 - 1, (h - width) * 4 - 1), (radius - width) * 4, fill=fill)
+            _shapes[key] = ImageTk.PhotoImage(big.resize((w, h), Image.LANCZOS))
+        canvas.shapes = getattr(canvas, "shapes", [])[-8:] + [_shapes[key]]  # ссылки хранятся, иначе Tk сотрёт картинку
+        canvas.create_image(round(x1), round(y1), image=_shapes[key], anchor="nw", tags=tags)
+        return
+    # На Mac — из кругов и прямоугольников: их Tk сглаживает сам, и на Retina они остаются чёткими
     if outline and outline != fill:  # обводка — та же фигура чуть крупнее, под заливкой
         rounded(canvas, x1, y1, x2, y2, radius, outline, tags=tags)
         x1, y1, x2, y2, radius = x1 + width, y1 + width, x2 - width, y2 - width, radius - width
@@ -128,6 +185,21 @@ class Panel(tk.Canvas):
         self.outline = color
         self.fit()
 
+    def glow(self, color, ms=180):
+        """Обводка плавно перетекает в новый цвет и запоминает его как спокойный."""
+        start, self.rest = self.outline, color
+        animate(self, ms, lambda t: self.outline_with(mix(start, color, t)))
+
+    def flash(self, color, ms=700):
+        """Обводка вспыхивает цветом и возвращается к спокойной."""
+        rest = getattr(self, "rest", self.outline)
+        animate(self, ms, lambda t: self.outline_with(mix(color, rest, t)))
+
+    def shake(self):
+        """Ошибка: содержимое вздрагивает, обводка вспыхивает красным."""
+        self.flash(BAD)
+        animate(self, 450, lambda t: self.coords(self.item, self.pad + 7 * math.sin(t * 5 * math.pi) * (1 - t), self.pad), key="shake")
+
 
 class Button(tk.Canvas):
     """Кнопка: работает от мыши и с клавиатуры (Tab, затем пробел или Enter). quiet — второстепенная."""
@@ -137,10 +209,10 @@ class Button(tk.Canvas):
         super().__init__(parent, bg=parent["bg"], highlightthickness=0, height=self.height, cursor="hand2", takefocus=1)
         if width:
             self.configure(width=width)
-        self.text, self.action, self.quiet, self.color = text, action, quiet, self.colors[0]
+        self.text, self.action, self.quiet, self.color, self.inset = text, action, quiet, self.colors[0], 0
         for event, index in (("<Enter>", 1), ("<Leave>", 0), ("<ButtonPress-1>", 2)):
-            self.bind(event, lambda e, index=index: self.paint(self.colors[index]))
-        self.bind("<ButtonRelease-1>", lambda e: (self.paint(self.colors[1]), action()))
+            self.bind(event, lambda e, index=index: self.fade(self.colors[index], 2 if index == 2 else 0))
+        self.bind("<ButtonRelease-1>", lambda e: (self.fade(self.colors[1]), action()))
         for key in ("<Return>", "<space>"):
             self.bind(key, lambda e: action())
         for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
@@ -152,13 +224,20 @@ class Button(tk.Canvas):
         self.color = color or self.color
         self.delete("all")
         focused = self.focus_get() is self
-        rounded(self, 0, 0, self.winfo_width(), self.height, self.height * 0.3, self.color, "white" if focused else LINE if self.quiet else None, 2 if focused else 1)
+        inset = self.inset  # нажатая кнопка чуть сжимается
+        rounded(self, inset, inset, self.winfo_width() - inset, self.height - inset, self.height * 0.3, self.color, "white" if focused else LINE if self.quiet else None, 2 if focused else 1)
         font = (FONT, 13) if self.quiet else (FONT, 14, "bold")
         self.create_text(self.winfo_width() / 2, self.height / 2, text=self.text, fill="white", font=font)
 
+    def fade(self, color, inset=0):
+        """Плавно меняет цвет кнопки; inset — на сколько точек она сжата."""
+        start, self.inset = self.color, inset
+        animate(self, 130, lambda t: self.paint(mix(start, color, t)))
+
     def label(self, text):
-        self.text = text
-        self.paint()
+        if text != self.text:
+            self.text = text
+            self.paint()
 
 
 class Switch(tk.Canvas):
@@ -166,7 +245,7 @@ class Switch(tk.Canvas):
 
     def __init__(self, parent, labels, selected, changed, segment=96):
         super().__init__(parent, bg=parent["bg"], highlightthickness=0, width=segment * len(labels) + 4, height=32, cursor="hand2", takefocus=1)
-        self.labels, self.selected, self.changed, self.segment = labels, selected, changed, segment
+        self.labels, self.selected, self.changed, self.segment, self.at = labels, selected, changed, segment, selected  # at — где сейчас ползунок
         self.bind("<Button-1>", lambda e: self.choose(min(len(labels) - 1, max(0, (e.x - 2) // segment))))
         self.bind("<Left>", lambda e: self.choose(max(0, self.selected - 1)))
         self.bind("<Right>", lambda e: self.choose(min(len(labels) - 1, self.selected + 1)))
@@ -176,8 +255,8 @@ class Switch(tk.Canvas):
 
     def choose(self, index):
         if index != self.selected:
-            self.selected = index
-            self.paint()
+            start, self.selected = self.at, index
+            animate(self, 200, lambda t: (setattr(self, "at", start + (index - start) * t), self.paint()))
             self.changed(index)
 
     def paint(self):
@@ -186,7 +265,7 @@ class Switch(tk.Canvas):
         self.delete("all")
         step = self.segment
         rounded(self, 0, 0, step * len(self.labels) + 4, 32, 10, RAISED, "white" if self.focus_get() is self else LINE)
-        rounded(self, 3 + step * self.selected, 3, 1 + step * (self.selected + 1), 29, 8, ACCENT)
+        rounded(self, 3 + step * self.at, 3, 1 + step * (self.at + 1), 29, 8, ACCENT, back=RAISED)
         for index, label in enumerate(self.labels):
             active = index == self.selected
             self.create_text(2 + step * (index + 0.5), 16, text=label, fill="white" if active else MUTED, font=(FONT, 12, "bold" if active else "normal"))
@@ -223,6 +302,7 @@ class Main(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ZenTap")
+        appear(self)
         self.configure(bg=INK, padx=28, pady=24)
         self.session = None
         if not MAC:  # на Mac значок берётся из самого приложения
@@ -314,8 +394,9 @@ class Main(tk.Tk):
         panel.pack(fill="x")
         entry = tk.Entry(panel.body, font=(FONT, 17), bg=RAISED, fg="white", insertbackground="white", relief="flat", bd=0, highlightthickness=0)
         entry.pack(fill="x")
-        entry.bind("<FocusIn>", lambda event: panel.outline_with(INDIGO), add=True)
-        entry.bind("<FocusOut>", lambda event: panel.outline_with(LINE), add=True)
+        entry.bind("<FocusIn>", lambda event: panel.glow(INDIGO), add=True)
+        entry.bind("<FocusOut>", lambda event: panel.glow(LINE), add=True)
+        entry.panel = panel
         return entry
 
     def _listen(self):
@@ -330,6 +411,7 @@ class Main(tk.Tk):
         self.password_field.delete(0, "end")
         self.password_field.insert(0, zentap.show_password(password))
         self.password_field.configure(state="readonly")
+        animate(self.password_field, 900, lambda t: self.password_field.configure(fg=mix(MINT, "#FFFFFF", t)))  # новый пароль заметно «загорается»
         self.restart_host()
 
     def restart_host(self):
@@ -367,7 +449,9 @@ class Main(tk.Tk):
 
     def _say(self, text, color=WARN):
         """Сообщение под кнопкой; пустое — строка убирается и не оставляет дыры."""
-        self.status.configure(text=text, fg=color)
+        if text and text != self.status["text"]:  # новое сообщение проявляется, а не выскакивает
+            animate(self.status, 260, lambda t: self.status.configure(fg=mix(SURFACE, color, t)))
+        self.status.configure(text=text)
         self.status.pack(anchor="w", pady=(10, 0)) if text else self.status.pack_forget()
 
     def _watch(self):
@@ -417,33 +501,51 @@ class Main(tk.Tk):
             self.session = viewer.Session(computer_id or self.id_entry.get(), self.password_entry.get(), token)
         except ValueError:
             self._say("Проверьте ID: это число из окна ZenTap на другом компьютере.")
+            self.id_entry.panel.shake()
             return
         self._say("")
-        self.connect_button.label("Подключаюсь…")
+        self.connect_button.label("Подключаюсь")
         self.session.start()
         self._wait_for_session()
 
     def _wait_for_session(self):
         session = self.session
+        button = self.connect_button
         if session.connected:
-            self.session = None
-            self.connect_button.label("Подключиться")
             self._say("")
             self._remember(session)
-            Viewer(self, session)
+            # Успех: кнопка и поля на миг становятся мятными, и только потом открывается окно управления
+            button.label("Подключено")
+            button.paint(GOOD)
+            for entry in (self.id_entry, self.password_entry):
+                entry.panel.flash(MINT)
+
+            def open_viewer():
+                self.session = None
+                button.label("Подключиться")
+                button.fade(button.colors[0])
+                Viewer(self, session)
+
+            self.after(450, open_viewer)
         elif not session.is_alive():
             self.session = None
-            self.connect_button.label("Подключиться")
+            button.label("Подключиться")
+            button.fade(button.colors[0])
             if session.refused and not session.password:  # входили сохранённым ключом, а пароль там сменили
                 self._remember(session, keep=False)
                 self._say("Пароль на том компьютере сменился. Введите ID и новый пароль.")
+                self.password_entry.panel.shake()
             else:
                 self._say(session.error)
+                (self.password_entry if session.refused else self.id_entry).panel.shake()
         else:
             if session.waiting:
-                self.connect_button.label("Ждём разрешения…")
                 self._say("Подтвердите подключение на том компьютере или на телефоне его хозяина.", MUTED)
-            self.after(100, self._wait_for_session)
+            # Пока ждём, кнопка «дышит», а точки бегут — видно, что программа не зависла
+            beat = time.monotonic()
+            button.label(("Ждём разрешения" if session.waiting else "Подключаюсь") + "." * (int(beat * 3) % 4))
+            button.paint(mix(PRESSED, INDIGO, 0.5 + 0.5 * math.sin(beat * 4)))
+            self.after(33, self._wait_for_session)
 
     def quit_app(self):
         self.host.terminate()
@@ -455,6 +557,7 @@ class Settings(tk.Toplevel):
 
     def __init__(self, main):
         super().__init__(main)
+        appear(self)
         self.main, self.values = main, zentap.Access(zentap.DATA).settings
         self.title("Настройки ZenTap")
         self.configure(bg=INK, padx=28, pady=24)
@@ -513,6 +616,7 @@ class Viewer(tk.Toplevel):
 
     def __init__(self, master, session):
         super().__init__(master)
+        appear(self)
         self.session = session
         self.title(f"ZenTap — {session.address}")
         self.geometry("1100x720")
