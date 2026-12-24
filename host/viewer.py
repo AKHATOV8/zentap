@@ -107,7 +107,7 @@ class Session(threading.Thread):
         except ssl.SSLError:
             self.error = "Ответил другой компьютер, не тот, чей это ID. Подключение отменено."
         except (OSError, TimeoutError):
-            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети."
+            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети. Из другой сети нужен включённый Tailscale на обоих устройствах и «ID через интернет»."
         except Exception as error:  # поток не должен умирать молча
             self.error = f"Соединение прервано: {error}"
         if self._incoming:

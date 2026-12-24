@@ -98,6 +98,13 @@ def run():
     expect(seen != {was}, "Обновление пароля: пароль не меняется")
     refresh_id.action()
     expect(main.id_field.get() == was_id, "Обновление ID: значение испортилось")
+    zentap.far_address = lambda found: "100.101.102.103"  # окно перечитывает адреса каждые 5 секунд
+    main.far = "100.101.102.103"  # как будто включён Tailscale: появляется строка «ID через интернет»
+    main._show_far()
+    layout(main, "Главное окно с ID через интернет")
+    expect("1 684 366 951" in main.far_note["text"], "ID через интернет не показан")
+    main._copy_far()
+    expect(main.clipboard_get() == "1684366951", "ID через интернет не скопирован")
     for page in ("devices", "chat", "settings", "link"):  # каждый раздел открывается из меню слева
         main.nav[page].action()
         layout(main, f"Раздел {page}")

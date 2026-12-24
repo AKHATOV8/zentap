@@ -335,7 +335,8 @@ class Access:
         """Пускать ли устройство. Знакомое — сразу; новое при включённом подтверждении ждёт ответа хозяина."""
         if device in self.blocked:
             return False
-        if device in self.devices or not self.settings["confirm"]:
+        # из интернета незнакомое устройство входит только после «Разрешить», что бы ни стояло в настройках
+        if device in self.devices or not (self.settings["confirm"] or from_internet(ws.remote_address[0])):
             if device and device not in self.devices:
                 self.remember(device, name)
             return True
@@ -681,7 +682,20 @@ def pick_address(candidates):
     return next((a for a in candidates if home(a)), candidates[0])
 
 
-def lan_address():
+FAR = ipaddress.ip_network("100.64.0.0/10")  # адреса Tailscale: по ним компьютер виден из любой сети
+
+
+def from_internet(address):
+    """Пришло ли подключение не из домашней сети: через Tailscale или с настоящего адреса в интернете."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except (TypeError, ValueError):
+        return False
+    return ip in FAR or ip.is_global
+
+
+def addresses():
+    """Все адреса этого компьютера; первым — тот, через который он выходит в сеть."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.connect(("192.0.2.1", 9))  # пакеты не отправляются, только выбирается сетевой интерфейс
         candidates = [s.getsockname()[0]]
@@ -694,7 +708,16 @@ def lan_address():
             candidates += socket.gethostbyname_ex(socket.gethostname())[2]
     except (OSError, subprocess.SubprocessError):
         pass
-    return pick_address(candidates)
+    return candidates
+
+
+def lan_address():
+    return pick_address(addresses())
+
+
+def far_address(candidates):
+    """Адрес Tailscale из списка адресов компьютера или None: по нему подключаются через интернет."""
+    return next((a for a in candidates if ipaddress.ip_address(a) in FAR), None)
 
 
 def ask_mac_permissions():

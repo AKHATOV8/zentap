@@ -558,5 +558,25 @@ class UpdateEnvironmentTest(unittest.TestCase):
         self.assertEqual((fresh["KEEP"], fresh["PYINSTALLER_RESET_ENVIRONMENT"]), ("1", "1"))
 
 
+class InternetTest(unittest.IsolatedAsyncioTestCase):
+    def test_tailscale_address_is_found_and_counts_as_internet(self):
+        self.assertEqual(zentap.far_address(["192.168.1.5", "100.101.102.103"]), "100.101.102.103")
+        self.assertIsNone(zentap.far_address(["192.168.1.5", "10.0.0.2"]))
+        self.assertEqual(zentap.id_address(str(zentap.computer_id("100.101.102.103"))), "100.101.102.103")
+        self.assertTrue(zentap.from_internet("100.101.102.103") and zentap.from_internet("8.8.8.8"))
+        self.assertFalse(zentap.from_internet("192.168.1.5") or zentap.from_internet("127.0.0.1"))
+
+    async def test_stranger_from_internet_waits_for_owner_even_without_confirm(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            zentap.save_json(folder / "settings.json", {"confirm": False})
+            access = zentap.Access(folder)
+            home, far = AsyncMock(), AsyncMock()
+            home.remote_address, far.remote_address = ("192.168.1.9", 1), ("100.101.102.103", 1)
+            self.assertTrue(await access.allowed(home, "home-phone", "iPhone"))
+            self.assertFalse(await access.allowed(far, "far-phone", "Чужой", wait=0.01))  # никто не разрешил
+            self.assertTrue(await access.allowed(far, "home-phone", "iPhone"))  # знакомое входит и из интернета
+
+
 if __name__ == "__main__":
     unittest.main()

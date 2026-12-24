@@ -587,6 +587,10 @@ class Main(tk.Tk):
         self.id_field = self._value(mine, "ID", zentap.show_id(zentap.computer_id(self.address)), self._refresh_id)
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password), self._refresh_password)
         self._note(mine, "Введите их в ZenTap на iPhone или втором компьютере в той же сети Wi-Fi. Никому не показывайте: они дают полный доступ.").pack(anchor="w", pady=(20, 9))
+        self.far = None  # адрес Tailscale: по нему подключаются через интернет
+        self.far_note = self._note(mine, "", INDIGO)
+        self.far_note.configure(cursor="hand2")
+        self.far_note.bind("<Button-1>", lambda event: self._copy_far())
 
         other = self._card(cards, "Управлять другим компьютером", side="right", anchor="n")
         self.id_entry = self._entry(other, "ID компьютера")
@@ -669,6 +673,23 @@ class Main(tk.Tk):
         if not changed:
             self._show(self.id_field, self.id_field.get())
             self._say("ID прежний. Он зависит от сети: станет другим, если подключиться к другому Wi-Fi.", MUTED)
+
+    def _show_far(self, copied=False):
+        """Строка «ID через интернет»: видна, пока на компьютере включён Tailscale."""
+        if self.far:
+            number = zentap.show_id(zentap.computer_id(self.far))
+            self.far_note.configure(text=f"ID через интернет: {number}" + (" — скопирован." if copied else ". Работает из любой сети, когда Tailscale включён и на втором устройстве. Нажмите, чтобы скопировать."))
+            self.far_note.pack(anchor="w")
+        else:
+            self.far_note.pack_forget()
+
+    def _copy_far(self):
+        if not self.far:  # Tailscale выключили, пока тянулись к строке
+            return
+        self.clipboard_clear()
+        self.clipboard_append(str(zentap.computer_id(self.far)))
+        self._show_far(copied=True)
+        self.after(1400, self._show_far)
 
     def _refresh_password(self):
         self.show_password(zentap.new_password(zentap.DATA, len(self.password_field.get().replace(" ", "")) > 4))
@@ -757,9 +778,13 @@ class Main(tk.Tk):
             # ID — это адрес в сети: сменили Wi-Fi — он другой. Показываем новый, иначе по старому не войти.
             self.looked = time.monotonic()
             try:
-                address = zentap.lan_address()
+                found = zentap.addresses()
+                address, far = zentap.pick_address(found), zentap.far_address(found)
             except OSError:  # сети сейчас нет вовсе — ждём, пока появится
-                address = self.address
+                address, far = self.address, self.far
+            if far != self.far:
+                self.far = far
+                self._show_far()
             if address != self.address:
                 self.address = address
                 self._show(self.id_field, zentap.show_id(zentap.computer_id(address)))
