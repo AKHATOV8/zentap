@@ -3,6 +3,8 @@ name: Windows
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write  # чтобы приложить установщик к выпуску
 jobs:
   build:
     runs-on: windows-latest
@@ -31,6 +33,11 @@ jobs:
         run: pyinstaller --noconfirm --onefile --windowed --name ZenTap --icon icons\ZenTap.ico --add-data icons:icons --collect-data soundcard --hidden-import _cffi_backend --log-level WARN app.py
       - name: Build installer
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer.iss'
+      - name: Attach installer to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release upload $env:GITHUB_REF_NAME dist/ZenTap-Setup.exe --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v4
         with:
           name: ZenTap-Windows

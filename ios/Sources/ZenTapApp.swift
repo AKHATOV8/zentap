@@ -58,6 +58,7 @@ struct WelcomeView: View {
     @State private var password = ""
     @State private var problem: String?
     @State private var isBusy = false
+    @State private var fresh: Update.Release?
     @FocusState private var focus: Field?
 
     var body: some View {
@@ -72,7 +73,20 @@ struct WelcomeView: View {
                         .font(.title3)
                         .foregroundStyle(Theme.secondaryText)
                         .multilineTextAlignment(.center)
+                    if let fresh {
+                        Link(destination: fresh.page) {
+                            Label("Вышла версия \(fresh.version) — скачать", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 44)
+                                .background(Theme.accent, in: .capsule)
+                                .foregroundStyle(.white)
+                        }
+                    } else {
+                        Text("Версия \(Update.current)").font(.footnote).foregroundStyle(Theme.secondaryText)
+                    }
                 }
+                .task { fresh = await Update.latest() }
 
                 VStack(alignment: .leading, spacing: 16) {
                     field("ID компьютера", prompt: "123 456", text: $id, focus: .id)

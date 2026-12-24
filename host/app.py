@@ -11,13 +11,16 @@ import socket
 import subprocess
 from pathlib import Path
 import sys
+import webbrowser
 import threading
+import time
 import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox
 
 from PIL import Image, ImageTk
 
+import update
 import viewer
 import zentap
 
@@ -230,7 +233,7 @@ class Main(tk.Tk):
         header.grid(row=0, column=0, columnspan=2, pady=(0, 20))
         logo(header, 60).pack(side="left", padx=(0, 16))
         tk.Label(header, text="ZenTap", bg=INK, fg="white", font=(FONT, 28, "bold")).pack(anchor="w")
-        tk.Label(header, text="Ваш компьютер — под рукой", bg=INK, fg=MUTED, font=(FONT, 13)).pack(anchor="w")
+        tk.Label(header, text=f"Ваш компьютер — под рукой · версия {update.VERSION}", bg=INK, fg=MUTED, font=(FONT, 13)).pack(anchor="w")
         Button(self, "Настройки", lambda: Settings(self), quiet=True, width=112).grid(row=0, column=1, sticky="ne")
         left, right = tk.Frame(self, bg=INK), tk.Frame(self, bg=INK)
         left.grid(row=1, column=0, sticky="n", padx=(0, 16))
@@ -249,6 +252,11 @@ class Main(tk.Tk):
         self.warning = self._note(mine, "", WARN)
         self.warning.configure(cursor="hand2", font=(FONT, 12, "bold"))
         self.warning.bind("<Button-1>", lambda event: self._open_settings())
+        self.fresh = None  # (версия, ссылка), когда вышло обновление
+        self.news = self._note(mine, "", INDIGO)
+        self.news.configure(cursor="hand2", font=(FONT, 12, "bold"))
+        self.news.bind("<Button-1>", lambda event: self.fresh and webbrowser.open(self.fresh[1]))
+        threading.Thread(target=self._look_for_update, daemon=True).start()
 
         self._steps(self._card(left, "Как подключиться сюда"), (
             "Откройте ZenTap на iPhone или на втором компьютере.",
@@ -388,7 +396,15 @@ class Main(tk.Tk):
             self.warning.pack(anchor="w", pady=(10, 0))
         else:
             self.warning.pack_forget()
+        if self.fresh and not self.news.winfo_ismapped():
+            self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. Нажмите, чтобы скачать.")
+            self.news.pack(anchor="w", pady=(10, 0))
         self.after(500, self._watch)
+
+    def _look_for_update(self):
+        while not self.fresh:  # окно рисует только главный поток, поэтому здесь лишь запоминаем ответ
+            self.fresh = update.check()
+            time.sleep(6 * 3600)
 
     def _open_settings(self):
         if MAC:

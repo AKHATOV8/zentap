@@ -446,5 +446,25 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, ['"input-ok"'])
 
 
+class UpdateTest(unittest.TestCase):
+    def test_only_a_newer_release_from_our_repository_is_offered(self):
+        import update
+
+        def release(tag, link):
+            return json.dumps({"tag_name": tag, "html_url": update.HOME + "releases", "assets": [{"name": update.FILE, "browser_download_url": link}]}).encode()
+
+        good = update.HOME + "releases/download/v9.10.0/" + update.FILE
+        for answer, expected in (
+            (release("v9.10.0", good), ("9.10.0", good)),  # 9.10 новее 9.9: сравниваем числа, а не буквы
+            (release("v" + update.VERSION, good), None),
+            (release("v0.9.0", good), None),
+            (release("v9.10.0", "https://example.com/ZenTap.dmg"), None),  # чужую ссылку не открываем
+            (b"not json", None),
+        ):
+            with patch.object(update, "_fetch", lambda: answer):
+                self.assertEqual(update.check(), expected)
+        self.assertGreater(update.numbers("v9.10.0"), update.numbers("9.9.9"))
+
+
 if __name__ == "__main__":
     unittest.main()
