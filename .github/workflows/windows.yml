@@ -23,6 +23,8 @@ jobs:
         run: python -c "import clipboard; clipboard.write('zentap-check'); assert clipboard.text() == 'zentap-check', clipboard.text(); print('files:', clipboard.files(), 'state:', clipboard.state())"
       - name: Screen capture on Windows
         run: python -c "import screen_mss; s = screen_mss.Screen(800); i = s.grab(); print(s.box, i.size if i else None); s.close()"
+      - uses: LABSN/sound-ci-helpers@v1  # виртуальная звуковая карта: на сервере своей нет
+        continue-on-error: true
       - name: Sound on Windows
         run: python soundcheck.py
       - name: Build exe
