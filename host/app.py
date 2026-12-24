@@ -509,7 +509,18 @@ class Main(tk.Tk):
             action = "Нажмите — обновится само." if update.automatic(self.fresh) else "Нажмите, чтобы скачать."
             self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. {action}{notes}")
             self.news.pack(anchor="w", pady=(10, 0))
+            self.after(600, self._offer_update)  # и один раз говорим об этом заметно, окном
         self.after(500, self._watch)
+
+    def _offer_update(self):
+        """Всплывающее уведомление о новой версии: что нового и кнопка, которая сразу её ставит."""
+        version, _, notes = self.fresh[:3]
+        self.deiconify()
+        self.lift()
+        news = f"Что нового: {notes}\n\n" if notes else ""
+        question = "Обновить сейчас? Программа перезапустится сама." if update.automatic(self.fresh) else "Открыть страницу загрузки?"
+        if messagebox.askyesno("Обновление ZenTap", f"Вышла версия {version} — у вас {update.VERSION}.\n\n{news}{question}", parent=self):
+            self._update()
 
     def _update(self):
         """Одно нажатие: скачать, проверить, заменить программу и открыть её снова."""

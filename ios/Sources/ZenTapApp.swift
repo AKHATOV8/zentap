@@ -63,6 +63,8 @@ struct WelcomeView: View {
     @State private var problem: String?
     @State private var isBusy = false
     @State private var fresh: Update.Release?
+    @State private var offersUpdate = false
+    @Environment(\.openURL) private var openURL
     @State private var failed: Field?  // поле, из-за которого не вышло подключиться
     @State private var shakes = 0
     @State private var succeeded = false
@@ -112,6 +114,13 @@ struct WelcomeView: View {
                 .task {
                     let found = await Update.latest()
                     withAnimation(.smooth) { fresh = found }
+                    offersUpdate = found != nil  // один раз говорим заметно, окном
+                }
+                .alert("Вышла версия \(fresh?.version ?? "")", isPresented: $offersUpdate, presenting: fresh) { fresh in
+                    Button("Скачать") { openURL(fresh.page) }
+                    Button("Позже", role: .cancel) {}
+                } message: { fresh in
+                    Text(fresh.notes.isEmpty ? "У вас версия \(Update.current)." : "У вас версия \(Update.current).\n\nЧто нового: \(fresh.notes)")
                 }
                 .appearing(shown, delay: 0)
 
