@@ -1,5 +1,9 @@
-"""Номер версии ZenTap и проверка, не вышла ли новая."""
+"""Номер версии ZenTap, проверка, не вышла ли новая, и её установка."""
+import hashlib
 import json
+import os
+import tempfile
+from pathlib import Path
 import subprocess
 import sys
 import urllib.request
@@ -22,16 +26,101 @@ def _fetch():
 
 
 def check():
-    """(версия, ссылка для скачивания, что нового), если вышла версия новее этой; иначе None. Нет сети — тоже None."""
+    """(версия, ссылка для скачивания, что нового, размер файла, контрольная сумма), если вышла версия новее этой; иначе None. Нет сети — тоже None."""
     try:
         release = json.loads(_fetch())
         version = release["tag_name"].lstrip("v")
         if numbers(version) <= numbers(VERSION):
             return None
-        links = [asset["browser_download_url"] for asset in release["assets"] if asset["name"] == FILE]
-        link = (links + [release["html_url"]])[0]
+        files = [asset for asset in release["assets"] if asset["name"] == FILE]
+        link = files[0]["browser_download_url"] if files else release["html_url"]
+        size, digest = (files[0].get("size", 0), files[0].get("digest") or "") if files else (0, "")
         # Открываем только страницы своего хранилища: ответ сети не должен увести на чужой сайт
         notes = " ".join(str(release.get("body") or "").split())[:300]  # описание выпуска одной строкой
-        return (version, link, notes) if link.startswith(HOME) else None
+        return (version, link, notes, size, digest) if link.startswith(HOME) else None
     except Exception:  # shortcut: любая ошибка сети или ответа — просто «обновлений нет», следующая проверка через 6 часов
         return None
+
+
+_file = None  # куда сейчас скачивается обновление
+
+
+def downloaded():
+    """Сколько байт обновления уже скачано: окно показывает по этому ход загрузки."""
+    try:
+        return _file.stat().st_size
+    except (AttributeError, OSError):
+        return 0
+
+
+def automatic(release):
+    """Можно ли поставить это обновление самим: нужна установленная программа, прямой файл и его контрольная сумма."""
+    return bool(getattr(sys, "frozen", False) and release[1].endswith("/" + FILE) and release[4].startswith("sha256:"))
+
+
+def team(app):
+    """Чьей подписью подписана программа Mac; пусто — подписи нет или она испорчена."""
+    if subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True).returncode:
+        return ""
+    lines = subprocess.run(["/usr/bin/codesign", "-dv", str(app)], capture_output=True, text=True).stderr.splitlines()
+    found = [line.split("=", 1)[1] for line in lines if line.startswith("TeamIdentifier=")]
+    return found[0] if found and found[0] != "not set" else ""
+
+
+def prepare(release, app=None):
+    """Скачивает и проверяет обновление; возвращает то, что нужно передать в launch. Ошибка — исключение.
+
+    Файл принимается, только если его контрольная сумма совпала с объявленной в выпуске.
+    На Mac новая программа должна быть подписана той же подписью, что и установленная.
+    """
+    global _file
+    folder = Path(tempfile.mkdtemp(prefix="zentap-update-"))
+    _file = folder / FILE
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/curl", "-fsSL", "-m", "900", "-A", "ZenTap", "-o", str(_file), release[1]], check=True)
+    else:
+        urllib.request.urlretrieve(release[1], _file)
+    with open(_file, "rb") as file:
+        if "sha256:" + hashlib.file_digest(file, "sha256").hexdigest() != release[4]:
+            raise ValueError("контрольная сумма обновления не совпала")
+    if sys.platform != "darwin":
+        return _file
+    app = Path(app or sys.executable).resolve()
+    app = app if app.suffix == ".app" else app.parents[2]  # .../ZenTap.app/Contents/MacOS/ZenTap
+    mount, new = folder / "disk", app.with_name(app.name + ".new")
+    subprocess.run(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint", str(mount), str(_file)], check=True)
+    try:
+        if not team(app) or team(mount / "ZenTap.app") != team(app):
+            raise ValueError("обновление подписано не той подписью")
+        subprocess.run(["/bin/rm", "-rf", str(new)], check=True)
+        subprocess.run(["/usr/bin/ditto", str(mount / "ZenTap.app"), str(new)], check=True)
+    finally:
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", str(mount)])
+    return app
+
+
+MAC_SWAP = """#!/bin/sh
+# $1 — номер закрывающейся программы, $2 — программа, $3 — открыть ли её после замены
+while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+rm -rf "$2.old"
+mv "$2" "$2.old" && mv "$2.new" "$2" && rm -rf "$2.old" || mv "$2.old" "$2"
+[ "$3" = open ] && open "$2"
+"""
+WINDOWS_SWAP = """@echo off
+rem %1 - installer, %2 - program to start afterwards
+ping -n 3 127.0.0.1 >nul
+start /wait "" "%~1" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+if exist "%LOCALAPPDATA%\\Programs\\ZenTap\\ZenTap.exe" (start "" "%LOCALAPPDATA%\\Programs\\ZenTap\\ZenTap.exe") else (start "" "%~2")
+"""
+
+
+def launch(ready, pid=None, reopen=True):
+    """Запускает замену программы; сразу после этого программа должна закрыться — замена её ждёт."""
+    folder = Path(tempfile.mkdtemp(prefix="zentap-swap-"))
+    if sys.platform == "darwin":
+        script = folder / "swap.sh"
+        script.write_text(MAC_SWAP)
+        return subprocess.Popen(["/bin/sh", str(script), str(pid or os.getpid()), str(ready), "open" if reopen else "stay"], start_new_session=True)
+    script = folder / "swap.bat"
+    script.write_text(WINDOWS_SWAP, encoding="ascii")
+    return subprocess.Popen(["cmd", "/c", str(script), str(ready), sys.executable], creationflags=subprocess.CREATE_NO_WINDOW)

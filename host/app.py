@@ -338,7 +338,8 @@ class Main(tk.Tk):
         self.fresh = None  # (версия, ссылка, что нового), когда вышло обновление
         self.news = self._note(mine, "", INDIGO)
         self.news.configure(cursor="hand2", font=(FONT, 12, "bold"))
-        self.news.bind("<Button-1>", lambda event: self.fresh and webbrowser.open(self.fresh[1]))
+        self.news.bind("<Button-1>", lambda event: self._update())
+        self.updating = self.swap = self.update_failed = None  # идёт ли установка; готовая замена; не вышло
         threading.Thread(target=self._look_for_update, daemon=True).start()
 
         self._steps(self._card(left, "Как подключиться сюда"), (
@@ -491,11 +492,43 @@ class Main(tk.Tk):
             self.warning.pack(anchor="w", pady=(10, 0))
         else:
             self.warning.pack_forget()
-        if self.fresh and not self.news.winfo_ismapped():
+        if self.swap:  # обновление скачано и проверено: закрываемся, замена ждёт только этого
+            update.launch(self.swap)
+            self.host.terminate()
+            self.destroy()
+            return
+        if self.update_failed:
+            self.update_failed = self.updating = None
+            self.news.configure(text="Обновление не удалось поставить само. Открываю страницу, где его можно скачать.")
+            webbrowser.open(self.fresh[1])
+        elif self.updating:
+            percent = f" {min(99, update.downloaded() * 100 // self.fresh[3])}%" if self.fresh[3] else ""
+            self.news.configure(text=f"Скачиваю версию {self.fresh[0]}…{percent} Программа перезапустится сама.")
+        elif self.fresh and not self.news.winfo_ismapped():
             notes = f"\nЧто нового: {self.fresh[2]}" if self.fresh[2] else ""
-            self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. Нажмите, чтобы скачать.{notes}")
+            action = "Нажмите — обновится само." if update.automatic(self.fresh) else "Нажмите, чтобы скачать."
+            self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. {action}{notes}")
             self.news.pack(anchor="w", pady=(10, 0))
         self.after(500, self._watch)
+
+    def _update(self):
+        """Одно нажатие: скачать, проверить, заменить программу и открыть её снова."""
+        if not self.fresh or self.updating:
+            return
+        if not update.automatic(self.fresh):
+            webbrowser.open(self.fresh[1])
+        elif self.guests:
+            self._say("Обновление поставится, когда отключится устройство, которое управляет этим компьютером.")
+        else:
+            self.updating = True
+            threading.Thread(target=self._prepare_update, daemon=True).start()
+
+    def _prepare_update(self):
+        try:  # окно рисует только главный поток, поэтому здесь лишь запоминаем итог
+            self.swap = update.prepare(self.fresh)
+        except Exception:
+            traceback.print_exc()
+            self.update_failed = True
 
     def _look_for_update(self):
         while not self.fresh:  # окно рисует только главный поток, поэтому здесь лишь запоминаем ответ
