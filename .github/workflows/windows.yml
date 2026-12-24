@@ -23,8 +23,10 @@ jobs:
         run: python -c "import clipboard; clipboard.write('zentap-check'); assert clipboard.text() == 'zentap-check', clipboard.text(); print('files:', clipboard.files(), 'state:', clipboard.state())"
       - name: Screen capture on Windows
         run: python -c "import screen_mss; s = screen_mss.Screen(800); i = s.grab(); print(s.box, i.size if i else None); s.close()"
+      - name: Sound on Windows
+        run: python soundcheck.py
       - name: Build exe
-        run: pyinstaller --noconfirm --onefile --windowed --name ZenTap --icon icons\ZenTap.ico --add-data icons:icons --log-level WARN app.py
+        run: pyinstaller --noconfirm --onefile --windowed --name ZenTap --icon icons\ZenTap.ico --add-data icons:icons --collect-data soundcard --hidden-import _cffi_backend --log-level WARN app.py
       - name: Build installer
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer.iss'
       - uses: actions/upload-artifact@v4

@@ -167,7 +167,7 @@ class Session(threading.Thread):
         if on == self.listening:
             return
         if not sound.available:
-            self.note = "Звук в окне управления пока работает только на Mac."
+            self.note = "На этом компьютере звук воспроизвести нечем."
             return
         player, self._player = self._player, sound.Player() if on else None
         if player:

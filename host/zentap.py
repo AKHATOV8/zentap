@@ -417,7 +417,7 @@ async def client(ws):
                     sound.cancel()
                     sound = None
                 if not hasattr(screen, "on_audio"):
-                    await ws.send('"no-audio"')  # shortcut: захват звука сделан только для Mac; для Windows нужен WASAPI loopback
+                    await ws.send('"no-audio"')  # этот компьютер не умеет снимать свой звук
                 elif command.get("on"):
                     sound = asyncio.create_task(_send_sound(ws, screen))
             elif view_only:
