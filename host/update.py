@@ -8,7 +8,7 @@ import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.6.0"  # меняет release.command — вручную не править
+VERSION = "1.6.1"  # меняет release.command — вручную не править
 HOME = "https://github.com/AKHATOV8/zentap/"
 LATEST = "https://api.github.com/repos/AKHATOV8/zentap/releases/latest"
 FILE = "ZenTap.dmg" if sys.platform == "darwin" else "ZenTap-Setup.exe"

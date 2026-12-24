@@ -176,6 +176,11 @@ struct WelcomeView: View {
                     .foregroundStyle(Theme.secondaryText)
                     .multilineTextAlignment(.center)
                     .appearing(shown, delay: 0.16)
+
+                Text("App by AKHATOV")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryText.opacity(0.7))
+                    .appearing(shown, delay: 0.2)
             }
             .padding(24)
             .frame(maxWidth: 480)
@@ -320,6 +325,54 @@ private struct UpdateCard: View {
     }
 }
 
+/// Уведомление поверх экрана компьютера: значок в цветной плашке и текст на карточке.
+private struct Banner: View {
+    let text: String
+    let symbol: String
+    var color = Theme.indigo
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(color)
+                .frame(width: 30, height: 30)
+                .background(color.opacity(0.18), in: .rect(cornerRadius: 9, style: .continuous))
+                .accessibilityHidden(true)
+            Text(text).font(.footnote.weight(.medium)).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(Theme.surface, in: .rect(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
+        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+        .padding(10)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Кнопка нижней панели: без своей подложки, но с откликом на нажатие и бледная, когда недоступна.
+private struct BarStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.4)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private extension View {
+    /// Карточка состояния посреди экрана: «подключаюсь», «ждём разрешения», ошибка.
+    func statusCard() -> some View {
+        padding(24)
+            .frame(maxWidth: 360)
+            .background(Theme.surface, in: .rect(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.hairline))
+            .padding(24)
+    }
+}
+
 struct RemoteScreen: View {
     let pairing: Pairing
     let forget: () -> Void
@@ -389,12 +442,7 @@ struct RemoteScreen: View {
     @ViewBuilder private var notice: some View {
         if let incoming = connection.incoming {
             // Сообщение хозяина видно сразу, поверх экрана; ответить можно в разделе клавиш, в «Чате»
-            Label("Хозяин: \(incoming)", systemImage: "message.fill")
-                .font(.footnote.weight(.medium))
-                .padding(14)
-                .background(Theme.raised, in: .rect(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.mint.opacity(0.6)))
-                .padding(10)
+            Banner(text: "Хозяин: \(incoming)", symbol: "message.fill", color: Theme.mint)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .onTapGesture { showsKeys = true }
                 .task(id: incoming) {
@@ -402,50 +450,34 @@ struct RemoteScreen: View {
                     connection.clearIncoming()
                 }
         } else if connection.ownerBusy {
-            Label("Хозяин сейчас управляет сам — ваши нажатия ждут.", systemImage: "person.fill")
-                .font(.footnote.weight(.medium))
-                .padding(14)
-                .background(Theme.raised, in: .rect(cornerRadius: 18, style: .continuous))
-                .padding(10)
+            Banner(text: "Хозяин сейчас управляет сам — ваши нажатия ждут.", symbol: "person.fill")
                 .transition(.opacity)
         } else if let note = connection.note {
             // Ход передачи файла; сам исчезает через несколько секунд
-            Label(note, systemImage: "doc.fill")
-                .font(.footnote.weight(.medium))
-                .padding(14)
-                .background(Theme.raised, in: .rect(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline))
-                .padding(10)
+            Banner(text: note, symbol: "doc.fill")
                 .task(id: note) {
                     try? await Task.sleep(for: .seconds(6))
                     connection.clearNote()
                 }
         } else if connection.viewOnly {
-            Label("Только просмотр: на компьютере отключено управление.", systemImage: "eye.fill")
-                .font(.footnote.weight(.medium))
-                .padding(14)
-                .background(Theme.raised, in: .rect(cornerRadius: 18, style: .continuous))
-                .padding(10)
+            Banner(text: "Только просмотр: на компьютере отключено управление.", symbol: "eye.fill", color: .orange)
         } else if connection.inputBlocked {
-            Label(
-                "Компьютер не выполняет нажатия. На Mac включите «Универсальный доступ» для ZenTap — это сообщение исчезнет само.",
-                systemImage: "hand.raised.fill"
+            Banner(
+                text: "Компьютер не выполняет нажатия. На Mac включите «Универсальный доступ» для ZenTap — это сообщение исчезнет само.",
+                symbol: "hand.raised.fill", color: .orange
             )
-            .font(.footnote.weight(.medium))
-            .padding(14)
-            .background(.orange, in: .rect(cornerRadius: 18, style: .continuous))
-            .foregroundStyle(.black)
-            .padding(10)
         } else if showsName {
             // Короткое подтверждение, что связь есть; потом не мешает экрану
             HStack(spacing: 8) {
                 Circle().fill(Theme.mint).frame(width: 8, height: 8)
                 Text(pairing.name).font(.footnote.weight(.semibold)).lineLimit(1)
+                Text("на связи").font(.footnote).foregroundStyle(Theme.mint)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(Theme.raised, in: .capsule)
+            .background(Theme.surface, in: .capsule)
             .overlay(Capsule().strokeBorder(Theme.hairline))
+            .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
             .padding(10)
             .transition(.opacity.combined(with: .move(edge: .top)))
             .accessibilityLabel("Подключено к \(pairing.name)")
@@ -460,21 +492,21 @@ struct RemoteScreen: View {
             VStack(spacing: 18) {
                 Image(systemName: reason == Connection.kickedText || reason == Connection.deniedText ? "person.fill.xmark" : "wifi.exclamationmark")
                     .symbolEffect(.bounce, value: reason)
-                    .font(.title)
+                    .font(.title2.weight(.semibold))
                     .foregroundStyle(Theme.indigo)
-                    .frame(width: 72, height: 72)
-                    .background(Theme.raised, in: .circle)
+                    .frame(width: 60, height: 60)
+                    .background(Theme.accent.opacity(0.22), in: .rect(cornerRadius: 16, style: .continuous))
                     .accessibilityHidden(true)
                 Text(reason).multilineTextAlignment(.center)
                 if reason != Connection.deniedText && reason != Connection.kickedText {
                     Text("Пробую подключиться снова…").font(.footnote).foregroundStyle(Theme.secondaryText)
                 }
-                Button("Войти заново", role: .destructive, action: forget)
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
+                Button(action: forget) {
+                    Text("Войти заново").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .buttonStyle(KeyStyle())
             }
-            .padding(28)
-            .frame(maxWidth: 420)
+            .statusCard()
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         default:
             VStack(spacing: 18) {
@@ -484,9 +516,9 @@ struct RemoteScreen: View {
                     : "Подключаюсь к «\(pairing.name)»…")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(Theme.secondaryText)
-                    .padding(.horizontal, 28)
                     .contentTransition(.opacity)
             }
+            .statusCard()
             .accessibilityElement(children: .combine)
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
@@ -504,23 +536,26 @@ struct RemoteScreen: View {
             .disabled(connection.state != .connected)
             barButton("square.grid.2x2", "Кнопки", selected: showsKeys) { showsKeys.toggle() }
         }
+        .padding(6)
+        .background(Theme.surface, in: .rect(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.hairline))
         .padding(.horizontal, 10)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
-        .background(Theme.surface)
-        .overlay(alignment: .top) { Theme.hairline.frame(height: 1) }
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 
     private func barButton(_ symbol: String, _ title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: symbol)
-                Text(title).lineLimit(1).minimumScaleFactor(0.7)
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.body.weight(.semibold)).frame(height: 22)
+                Text(title).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
             }
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 50)
+            .foregroundStyle(selected ? Theme.indigo : .white)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(selected ? Theme.accent.opacity(0.28) : .clear, in: .rect(cornerRadius: 16, style: .continuous))
+            .contentShape(.rect)
         }
-        .buttonStyle(KeyStyle(selected: selected))
+        .buttonStyle(BarStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -563,7 +598,8 @@ private struct KeysSheet: View {
                             .onSubmit(sendDraft)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
-                            .background(Theme.raised, in: .rect(cornerRadius: 12, style: .continuous))
+                            .background(Theme.field, in: .rect(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline))
                         Button("Отправить", systemImage: "arrow.up.circle.fill", action: sendDraft)
                             .labelStyle(.iconOnly)
                             .font(.title)
@@ -640,8 +676,12 @@ private struct KeysSheet: View {
                     }
                 }
 
-                Button("Отключиться от «\(pairing.name)»", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive, action: forget)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                Button(role: .destructive, action: forget) {
+                    Label("Отключиться от «\(pairing.name)»", systemImage: "rectangle.portrait.and.arrow.right")
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .background(Color.red.opacity(0.12), in: .rect(cornerRadius: Theme.corner, style: .continuous))
+                        .contentShape(.rect)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 26)
@@ -659,9 +699,9 @@ private struct KeysSheet: View {
     ]
 
     private func header(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Theme.secondaryText)
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
             .accessibilityAddTraits(.isHeader)
     }
 
