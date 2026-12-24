@@ -45,7 +45,7 @@ PORT = 8765
 # Качество картинки: наибольшая ширина кадра и качество JPEG
 QUALITY = {"low": (1280, 50), "normal": (2048, 80), "high": (3840, 92)}  # ширина кадра и качество JPEG
 # confirm включён сразу: пароль из 4 цифр можно подобрать, перехватив один вход в той же сети, а без «Разрешить» чужое устройство всё равно не войдёт
-DEFAULTS = {"quality": "normal", "view_only": False, "confirm": True}
+DEFAULTS = {"quality": "normal", "view_only": False, "confirm": True, "auto_update": True}  # auto_update читает только окно
 SAVE = Path.home() / "Downloads" / "ZenTap"  # сюда складываются принятые файлы
 CHUNK = 96 * 1024  # файл идёт частями такого размера
 CLIP_LIMIT = 200_000  # текст длиннее в общий буфер обмена не передаётся
