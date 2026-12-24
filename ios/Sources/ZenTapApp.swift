@@ -99,6 +99,12 @@ struct WelcomeView: View {
                                 .background(Theme.accent, in: .capsule)
                                 .foregroundStyle(.white)
                         }
+                        if !fresh.notes.isEmpty {
+                            Text("Что нового: \(fresh.notes)")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.secondaryText)
+                                .multilineTextAlignment(.center)
+                        }
                     } else {
                         Text("Версия \(Update.current)").font(.footnote).foregroundStyle(Theme.secondaryText)
                     }

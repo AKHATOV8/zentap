@@ -87,7 +87,10 @@ def run_host(port):
 
     threading.Thread(target=listen, daemon=True).start()
     try:
-        asyncio.run(zentap.main(lambda request, name: link.sendall((json.dumps({"ask": request, "name": name}) + "\n").encode())))
+        asyncio.run(zentap.main(
+            lambda request, name: link.sendall((json.dumps({"ask": request, "name": name}) + "\n").encode()),
+            lambda addresses: link.sendall((json.dumps({"guests": addresses}) + "\n").encode()),
+        ))
     except BaseException:
         traceback.print_exc()
         raise
@@ -332,7 +335,7 @@ class Main(tk.Tk):
         self.warning = self._note(mine, "", WARN)
         self.warning.configure(cursor="hand2", font=(FONT, 12, "bold"))
         self.warning.bind("<Button-1>", lambda event: self._open_settings())
-        self.fresh = None  # (версия, ссылка), когда вышло обновление
+        self.fresh = None  # (версия, ссылка, что нового), когда вышло обновление
         self.news = self._note(mine, "", INDIGO)
         self.news.configure(cursor="hand2", font=(FONT, 12, "bold"))
         self.news.bind("<Button-1>", lambda event: self.fresh and webbrowser.open(self.fresh[1]))
@@ -367,7 +370,10 @@ class Main(tk.Tk):
         self.control, self.link, self.asks = socket.create_server(("127.0.0.1", 0)), None, queue.SimpleQueue()
         threading.Thread(target=self._listen, daemon=True).start()
         self.host = start_host(self.control.getsockname()[1])
+        self.guests = []  # адреса устройств, которые сейчас управляют этим компьютером
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
+        if MAC:
+            self.createcommand("tk::mac::Quit", self.quit_app)  # ⌘Q идёт через ту же проверку
         self._watch()
         self.update()  # размер окна считается по содержимому, и только потом закрепляется
         self.resizable(False, False)
@@ -416,6 +422,7 @@ class Main(tk.Tk):
 
     def restart_host(self):
         # Приём подключений читает пароль и настройки при запуске
+        self.guests = []
         self.host.terminate()
         self.host.wait(5)
         self.host = start_host(self.control.getsockname()[1])
@@ -458,6 +465,9 @@ class Main(tk.Tk):
         """Следит за разрешениями macOS и за тем, жив ли приём подключений."""
         while not self.asks.empty():
             ask = self.asks.get()
+            if "guests" in ask:
+                self.guests = ask["guests"]
+                continue
             self.lift()
             self.focus_force()
             ok = messagebox.askyesno("ZenTap", f"«{ask['name']}» хочет управлять этим компьютером.\n\nРазрешить?", parent=self)
@@ -465,6 +475,7 @@ class Main(tk.Tk):
                 self.link.sendall((json.dumps({"answer": ask["ask"], "ok": ok}) + "\n").encode())
         problems = []
         if self.host.poll() is not None:
+            self.guests = []  # приём подключений не работает — значит, никто не подключён
             problems.append("Приём подключений не запустился: возможно, ZenTap уже открыт.")
         elif MAC:
             import Quartz
@@ -481,7 +492,8 @@ class Main(tk.Tk):
         else:
             self.warning.pack_forget()
         if self.fresh and not self.news.winfo_ismapped():
-            self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. Нажмите, чтобы скачать.")
+            notes = f"\nЧто нового: {self.fresh[2]}" if self.fresh[2] else ""
+            self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. Нажмите, чтобы скачать.{notes}")
             self.news.pack(anchor="w", pady=(10, 0))
         self.after(500, self._watch)
 
@@ -501,6 +513,11 @@ class Main(tk.Tk):
             self.session = viewer.Session(computer_id or self.id_entry.get(), self.password_entry.get(), token)
         except ValueError:
             self._say("Проверьте ID: это число из окна ZenTap на другом компьютере.")
+            self.id_entry.panel.shake()
+            return
+        if reason := viewer.impossible(self.session.address, self.guests):
+            self.session = None
+            self._say(reason)
             self.id_entry.panel.shake()
             return
         self._say("")
@@ -548,6 +565,14 @@ class Main(tk.Tk):
             self.after(33, self._wait_for_session)
 
     def quit_app(self):
+        if self.guests:
+            # Тот, кто управляет этим компьютером, не должен закрыть ZenTap и оборвать связь
+            self.deiconify()
+            self.lift()
+            self._say("ZenTap нельзя закрыть, пока этим компьютером управляет другое устройство. Сначала отключите его.")
+            self.connect_button.fade(BAD)
+            self.after(700, lambda: self.connect_button.fade(self.connect_button.colors[0]))
+            return
         self.host.terminate()
         self.destroy()
 

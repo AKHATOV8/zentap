@@ -297,6 +297,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             patch.object(zentap, "Keyboard", MagicMock()),
             patch.object(zentap, "input_allowed", lambda: False),
         ):
+            guests = []
+            zentap.access.on_guests = guests.append
             token, tls, fingerprint, password = zentap.credentials(Path(folder) / "p")
             self.assertEqual(token, zentap.credentials(Path(folder) / "p")[0])
             self.assertEqual(token, zentap.proof(password, fingerprint))
@@ -319,6 +321,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsInstance(await asyncio.wait_for(ws.recv(), 2), bytes)
                     await ws.send('{"t":"down"}')
                 await asyncio.sleep(0.2)
+            self.assertEqual(guests, [["127.0.0.1"], []])  # окно узнаёт, кто подключён и когда он ушёл
             mouse.press.assert_called_once_with(Button.left)
             mouse.release.assert_called_once_with(Button.left)
 
@@ -446,16 +449,25 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, ['"input-ok"'])
 
 
+class LoopTest(unittest.TestCase):
+    def test_connecting_to_itself_or_back_to_its_controller_is_refused(self):
+        with patch.object(zentap, "lan_address", lambda: "192.168.1.5"):
+            self.assertIn("этого же компьютера", viewer.impossible("192.168.1.5", []))
+            self.assertIn("этого же компьютера", viewer.impossible("127.0.0.1", []))
+            self.assertIn("по кругу", viewer.impossible("192.168.1.9", ["192.168.1.9"]))
+            self.assertIsNone(viewer.impossible("192.168.1.9", ["192.168.1.7"]))
+
+
 class UpdateTest(unittest.TestCase):
     def test_only_a_newer_release_from_our_repository_is_offered(self):
         import update
 
         def release(tag, link):
-            return json.dumps({"tag_name": tag, "html_url": update.HOME + "releases", "assets": [{"name": update.FILE, "browser_download_url": link}]}).encode()
+            return json.dumps({"tag_name": tag, "body": "Что нового", "html_url": update.HOME + "releases", "assets": [{"name": update.FILE, "browser_download_url": link}]}).encode()
 
         good = update.HOME + "releases/download/v9.10.0/" + update.FILE
         for answer, expected in (
-            (release("v9.10.0", good), ("9.10.0", good)),  # 9.10 новее 9.9: сравниваем числа, а не буквы
+            (release("v9.10.0", good), ("9.10.0", good, "Что нового")),  # 9.10 новее 9.9: сравниваем числа, а не буквы
             (release("v" + update.VERSION, good), None),
             (release("v0.9.0", good), None),
             (release("v9.10.0", "https://example.com/ZenTap.dmg"), None),  # чужую ссылку не открываем

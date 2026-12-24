@@ -288,10 +288,16 @@ class Access:
 
     def __init__(self, folder=None, on_ask=None):
         self.folder, self.on_ask = folder, on_ask
+        self.on_guests = None  # кому сообщать адреса подключённых устройств
         self.settings = {**DEFAULTS, **(load_json(folder / "settings.json", {}) if folder else {})}
         self.devices = load_json(folder / "devices.json", {}) if folder else {}
         self.connected, self.pending, self.loop = set(), {}, None
         self.clip_state, self.copied = None, []  # последнее виденное состояние буфера обмена и скопированные файлы
+
+    def guests(self):
+        """Сообщает главному окну, кто сейчас подключён: оно не даст закрыть ZenTap и подключиться «по кругу»."""
+        if self.on_guests:
+            self.on_guests(sorted({ws.remote_address[0] for ws in self.connected}))
 
     async def tell(self, message):
         for ws in list(self.connected):
@@ -400,6 +406,7 @@ async def client(ws):
             await ws.close(4003, "denied")
             return
         access.connected.add(ws)
+        access.guests()
         width, quality = QUALITY[access.settings["quality"]]
         view_only = access.settings["view_only"]
         screen = await loop.run_in_executor(worker, Screen, width)
@@ -451,6 +458,7 @@ async def client(ws):
         pass
     finally:
         access.connected.discard(ws)
+        access.guests()
         if control:
             control.release()
         if incoming:
@@ -637,11 +645,12 @@ def ask_mac_permissions():
         print("   Затем полностью закройте его и запустите ZenTap снова.\n")
 
 
-async def main(on_ask=None):
+async def main(on_ask=None, on_guests=None):
     global access
     if MAC:
         ask_mac_permissions()
     access = Access(DATA, on_ask)
+    access.on_guests = on_guests
     access.loop = asyncio.get_running_loop()
     token, tls, fingerprint, password = credentials(DATA)
     # shortcut: ID — это адрес в локальной сети, он меняется вместе с IP и не работает через интернет; для этого нужен свой сервер-посредник

@@ -51,6 +51,18 @@ def key_command(keysym, char, state, keycode, mac=sys.platform == "darwin"):
     return None
 
 
+def impossible(address, guests):
+    """Почему к этому адресу подключаться нельзя (словами) или None, если можно.
+
+    guests — адреса устройств, которые сейчас управляют этим компьютером.
+    """
+    if address in (zentap.lan_address(), "127.0.0.1"):
+        return "Такое соединение невозможно: это ID этого же компьютера."
+    if address in guests:
+        return "Такое соединение невозможно: тот компьютер сейчас сам управляет этим. Подключение по кругу зациклило бы экран."
+    return None
+
+
 class Session(threading.Thread):
     """Связь с удалённым компьютером в отдельном потоке.
 

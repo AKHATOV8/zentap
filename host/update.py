@@ -4,7 +4,7 @@ import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.2.0"  # меняет release.command — вручную не править
+VERSION = "1.3.0"  # меняет release.command — вручную не править
 HOME = "https://github.com/AKHATOV8/zentap/"
 LATEST = "https://api.github.com/repos/AKHATOV8/zentap/releases/latest"
 FILE = "ZenTap.dmg" if sys.platform == "darwin" else "ZenTap-Setup.exe"
@@ -22,7 +22,7 @@ def _fetch():
 
 
 def check():
-    """(версия, ссылка для скачивания), если вышла версия новее этой; иначе None. Нет сети — тоже None."""
+    """(версия, ссылка для скачивания, что нового), если вышла версия новее этой; иначе None. Нет сети — тоже None."""
     try:
         release = json.loads(_fetch())
         version = release["tag_name"].lstrip("v")
@@ -31,6 +31,7 @@ def check():
         links = [asset["browser_download_url"] for asset in release["assets"] if asset["name"] == FILE]
         link = (links + [release["html_url"]])[0]
         # Открываем только страницы своего хранилища: ответ сети не должен увести на чужой сайт
-        return (version, link) if link.startswith(HOME) else None
+        notes = " ".join(str(release.get("body") or "").split())[:300]  # описание выпуска одной строкой
+        return (version, link, notes) if link.startswith(HOME) else None
     except Exception:  # shortcut: любая ошибка сети или ответа — просто «обновлений нет», следующая проверка через 6 часов
         return None

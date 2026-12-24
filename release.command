@@ -1,8 +1,11 @@
 #!/bin/bash
-# Выпуск новой версии ZenTap: ./release.command 1.2.0
+# Выпуск новой версии ZenTap: ./release.command 1.2.0 "Что нового одной-двумя фразами"
+# Текст «что нового» приложения показывают в уведомлении об обновлении.
 # Ставит номер версии везде, проверяет, собирает Mac и iPhone, выкладывает выпуск; Windows дособирает GitHub.
 cd "$(dirname "$0")" || exit 1
 V="$1"
+NOTES="$2"
+[ -n "$NOTES" ] || { echo "Добавьте, что нового: ./release.command 1.2.0 \"Что исправлено и добавлено\""; exit 1; }
 echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Укажите номер версии, например: ./release.command 1.2.0"; exit 1; }
 sed -i '' "s/^VERSION = \"[0-9.]*\"/VERSION = \"$V\"/" host/update.py
 sed -i '' "s/^AppVersion=.*/AppVersion=$V/" host/installer.iss
@@ -17,5 +20,5 @@ rm -rf ios/build/ipa && mkdir -p ios/build/ipa/Payload && cp -R ios/build/Build/
 git add -A && git commit -q -m "ZenTap $V"
 git push -q origin main || exit 1
 gh release create "v$V" host/dist/ZenTap.dmg host/dist/ZenTap-unsigned.ipa --title "ZenTap $V" \
-  --notes "Mac: ZenTap.dmg. Windows: ZenTap-Setup.exe (появится через несколько минут). iPhone: ZenTap-unsigned.ipa." || exit 1
+  --notes "$NOTES" || exit 1
 echo "Готово: версия $V выложена."
