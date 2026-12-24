@@ -549,7 +549,7 @@ class Main(tk.Tk):
     def _look_for_update(self):
         while not self.fresh:  # окно рисует только главный поток, поэтому здесь лишь запоминаем ответ
             self.fresh = update.check()
-            time.sleep(6 * 3600)
+            time.sleep(15 * 60)  # новую версию замечаем за четверть часа, не дожидаясь перезапуска
 
     def _open_settings(self):
         if MAC:

@@ -53,6 +53,8 @@ final class Connection {
     static let deniedText = "Хозяин компьютера не разрешил подключение."
 
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
+    /// Компьютер не ответил на подключение за 8 секунд.
+    @ObservationIgnored private var timedOut = false
 
     /// Держит связь, пока задачу не отменят; после обрыва подключается снова.
     func run(_ pairing: Pairing) async {
@@ -80,6 +82,15 @@ final class Connection {
         remoteFiles = []
         stopSound()  // после переподключения компьютер звук не шлёт, пока не попросим снова
         socket.resume()
+        timedOut = false
+        // Из мобильной сети адрес в Wi-Fi недоступен, и без этого iOS ждёт ответа целую минуту
+        let watchdog = Task {
+            try await Task.sleep(for: .seconds(8))
+            guard socket.response == nil else { return }
+            timedOut = true
+            socket.cancel()
+        }
+        defer { watchdog.cancel() }
 
         await withTaskCancellationHandler {
             do {
@@ -94,7 +105,7 @@ final class Connection {
                 try? download?.file.close()
                 download = nil
                 denied = socket.closeCode.rawValue == 4003 || socket.closeReason == Data("denied".utf8)
-                if !Task.isCancelled { state = .failed(Self.explain(error, socket, denied: denied)) }
+                if !Task.isCancelled { state = .failed(timedOut ? Self.noAnswerText : Self.explain(error, socket, denied: denied)) }
             }
         } onCancel: {
             socket.cancel(with: .goingAway, reason: nil)
@@ -288,8 +299,10 @@ final class Connection {
         if (error as? URLError)?.code == .cancelled {
             return "Это не тот компьютер, с которым вы связывались. Войдите заново."
         }
-        return "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и вы в одной сети Wi-Fi."
+        return noAnswerText
     }
+
+    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и телефон подключён к той же сети Wi-Fi, а не к мобильному интернету."
 }
 
 /// Доверяет только тому сертификату, отпечаток которого был в QR-коде.

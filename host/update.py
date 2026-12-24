@@ -38,7 +38,7 @@ def check():
         # Открываем только страницы своего хранилища: ответ сети не должен увести на чужой сайт
         notes = " ".join(str(release.get("body") or "").split())[:300]  # описание выпуска одной строкой
         return (version, link, notes, size, digest) if link.startswith(HOME) else None
-    except Exception:  # shortcut: любая ошибка сети или ответа — просто «обновлений нет», следующая проверка через 6 часов
+    except Exception:  # shortcut: любая ошибка сети или ответа — просто «обновлений нет», следующая проверка через 15 минут
         return None
 
 
