@@ -40,6 +40,18 @@ struct Pairing: Equatable {
         case unreachable
     }
 
+    /// Адрес своего сервера-посредника, тот же, что RELAY в host/zentap.py; пусто — посредника нет.
+    nonisolated static let relay = ""
+
+    /// Куда подключаться по ID: 7 цифр — компьютер за посредником, остальное — адрес в сети.
+    nonisolated static func endpoint(fromID id: String) -> (address: String, port: Int)? {
+        let digits = id.filter(\.isNumber)
+        if !relay.isEmpty, digits.count == 7, let number = Int(digits), (1_000_000..<1_065_536).contains(number) {
+            return (relay, number - 1_000_000)
+        }
+        return address(fromID: id).map { ($0, 8765) }
+    }
+
     /// ID — это адрес компьютера в сети, записанный одним числом.
     /// Адрес компьютера по ID. Правила те же, что в host/zentap.py: 6 цифр — 192.168.x.x,
     /// 8 цифр — 10.x.x.x или 172.16–31.x.x, 9–10 цифр — адрес целиком.
@@ -73,14 +85,14 @@ struct Pairing: Equatable {
     }
 
     static func enter(id: String, password: String) async -> Result<Pairing, EntryError> {
-        guard let address = address(fromID: id) else { return .failure(.badID) }
-        guard let fingerprint = await CertificateReader.fingerprint(of: address) else { return .failure(.unreachable) }
+        guard let (address, port) = endpoint(fromID: id) else { return .failure(.badID) }
+        guard let fingerprint = await CertificateReader.fingerprint(of: address, port: port) else { return .failure(.unreachable) }
         let password = password.uppercased().filter { $0.isLetter || $0.isNumber }
         let token = await Task.detached { proof(password: password, fingerprint: fingerprint) }.value
         var link = URLComponents()
         link.scheme = "zentap"
         link.host = address
-        link.port = 8765
+        link.port = port
         link.queryItems = [
             URLQueryItem(name: "name", value: "ID \(id.filter(\.isNumber))"),
             URLQueryItem(name: "token", value: token),
@@ -130,8 +142,8 @@ private nonisolated final class CertificateReader: NSObject, URLSessionDelegate,
     private let lock = NSLock()
     private var found: String?
 
-    static func fingerprint(of address: String) async -> String? {
-        guard let url = URL(string: "https://\(address):8765/") else { return nil }
+    static func fingerprint(of address: String, port: Int) async -> String? {
+        guard let url = URL(string: "https://\(address):\(port)/") else { return nil }
         let reader = CertificateReader()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 6

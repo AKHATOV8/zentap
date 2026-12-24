@@ -1,5 +1,6 @@
 """Приложение ZenTap для Mac и Windows: показывает ID и пароль этого компьютера
 и подключается к другим компьютерам. Запуск: python app.py"""
+import ipaddress
 import asyncio
 import io
 import json
@@ -587,7 +588,7 @@ class Main(tk.Tk):
         self.id_field = self._value(mine, "ID", zentap.show_id(zentap.computer_id(self.address)), self._refresh_id)
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password), self._refresh_password)
         self._note(mine, "Введите их в ZenTap на iPhone или втором компьютере в той же сети Wi-Fi. Никому не показывайте: они дают полный доступ.").pack(anchor="w", pady=(20, 9))
-        self.far = None  # адрес Tailscale: по нему подключаются через интернет
+        self.far = None  # ID для подключения через интернет: через посредника или Tailscale
         self.far_note = self._note(mine, "", INDIGO)
         self.far_note.configure(cursor="hand2")
         self.far_note.bind("<Button-1>", lambda event: self._copy_far())
@@ -677,17 +678,25 @@ class Main(tk.Tk):
     def _show_far(self, copied=False):
         """Строка «ID через интернет»: видна, пока на компьютере включён Tailscale."""
         if self.far:
-            number = zentap.show_id(zentap.computer_id(self.far))
-            self.far_note.configure(text=f"ID через интернет: {number}" + (" — скопирован." if copied else ". Работает из любой сети, когда Tailscale включён и на втором устройстве. Нажмите, чтобы скопировать."))
+            number = zentap.show_id(self.far)
+            self.far_note.configure(text=f"ID через интернет: {number}" + (" — скопирован." if copied else ". Работает из любой сети" + self._far_condition() + ". Нажмите, чтобы скопировать."))
             self.far_note.pack(anchor="w")
         else:
             self.far_note.pack_forget()
+
+    def _far_condition(self):
+        """Что нужно, чтобы ID через интернет работал: зависит от того, как компьютер виден снаружи."""
+        if self.far < 10_000_000:  # через посредника
+            return ""
+        if ipaddress.ip_address(self.far) in zentap.FAR:
+            return ", когда Tailscale включён и на втором устройстве"
+        return f", когда на роутере открыт порт {zentap.PORT} на адрес {self.address}"
 
     def _copy_far(self):
         if not self.far:  # Tailscale выключили, пока тянулись к строке
             return
         self.clipboard_clear()
-        self.clipboard_append(str(zentap.computer_id(self.far)))
+        self.clipboard_append(str(self.far))
         self._show_far(copied=True)
         self.after(1400, self._show_far)
 
@@ -741,7 +750,7 @@ class Main(tk.Tk):
 
     def _remember(self, session, keep=True):
         """Кладёт компьютер в начало списка недавних (или убирает, если ключ больше не подходит)."""
-        shown = zentap.show_id(zentap.computer_id(session.address))
+        shown = zentap.show_id(session.number)
         recent = [e for e in zentap.load_json(zentap.DATA / "recent.json", []) if e["id"] != shown]
         # shortcut: рядом с ID хранится ключ входа (не пароль), файл доступен только владельцу; перенести в системную связку ключей, если компьютером пользуются несколько человек
         zentap.save_json(zentap.DATA / "recent.json", ([{"id": shown, "token": session.token}] if keep else []) + recent[:4])
@@ -779,7 +788,7 @@ class Main(tk.Tk):
             self.looked = time.monotonic()
             try:
                 found = zentap.addresses()
-                address, far = zentap.pick_address(found), zentap.far_address(found)
+                address, far = zentap.pick_address(found), zentap.internet_id(zentap.DATA, found)
             except OSError:  # сети сейчас нет вовсе — ждём, пока появится
                 address, far = self.address, self.far
             if far != self.far:
@@ -1124,7 +1133,7 @@ class Viewer(tk.Toplevel):
         logo = tk.Canvas(bar, width=26, height=26, bg=SURFACE, highlightthickness=0)
         draw_logo(logo, 0, 0, 26)
         logo.pack(side="left")
-        tk.Label(bar, text=zentap.show_id(zentap.computer_id(session.address)), bg=SURFACE, fg="white", font=(FONT, 14, "bold")).pack(side="left", padx=10)
+        tk.Label(bar, text=zentap.show_id(session.number), bg=SURFACE, fg="white", font=(FONT, 14, "bold")).pack(side="left", padx=10)
         self.state = Pill(bar, "Управление")
         self.state.pack(side="left")
         Button(bar, "Отключиться", self._close, quiet=True, danger=True, width=124).pack(side="right")

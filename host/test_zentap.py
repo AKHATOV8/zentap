@@ -566,6 +566,13 @@ class InternetTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(zentap.from_internet("100.101.102.103") and zentap.from_internet("8.8.8.8"))
         self.assertFalse(zentap.from_internet("192.168.1.5") or zentap.from_internet("127.0.0.1"))
 
+    def test_internet_id_prefers_public_address(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(zentap, "public_address", lambda: "203.0.113.7"):
+            number = zentap.internet_id(Path(folder), ["192.168.1.5", "100.101.102.103"])
+            self.assertEqual(zentap.id_endpoint(str(number)), ("203.0.113.7", zentap.PORT))
+        with tempfile.TemporaryDirectory() as folder, patch.object(zentap, "public_address", lambda: None):
+            self.assertIsNone(zentap.internet_id(Path(folder), ["192.168.1.5"]))
+
     async def test_stranger_from_internet_waits_for_owner_even_without_confirm(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -576,6 +583,42 @@ class InternetTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await access.allowed(home, "home-phone", "iPhone"))
             self.assertFalse(await access.allowed(far, "far-phone", "Чужой", wait=0.01))  # никто не разрешил
             self.assertTrue(await access.allowed(far, "home-phone", "iPhone"))  # знакомое входит и из интернета
+
+
+class RelayTest(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_reaches_computer_through_relay_and_is_marked(self):
+        import relay
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            seen = []
+
+            async def computer(reader, writer):  # вместо настоящего приёма подключений: отвечает тем же
+                seen.append(writer.get_extra_info("peername")[1] in zentap.RELAYED)
+                writer.write((await reader.readline()).upper())
+                await writer.drain()
+                writer.close()
+
+            local = await asyncio.start_server(computer, "127.0.0.1", 0)
+            middle = await asyncio.start_server(relay.Relay(folder / "ports.json", 41000, 41050).control, "127.0.0.1", 0)
+            link = asyncio.create_task(zentap.relay_link(folder, "127.0.0.1", middle.sockets[0].getsockname()[1], local.sockets[0].getsockname()[1]))
+            try:
+                for _ in range(100):
+                    if (folder / "relay").exists() and (folder / "relay").read_text():
+                        break
+                    await asyncio.sleep(0.02)
+                number = zentap.internet_id(folder, [])
+                with patch.object(zentap, "RELAY", "127.0.0.1"):
+                    address, port = zentap.id_endpoint(str(number))
+                self.assertEqual(json.loads((folder / "ports.json").read_text()), {(folder / "relay-key").read_text(): port})
+                reader, writer = await asyncio.open_connection(address, port)
+                writer.write(b"hello\n")
+                self.assertEqual(await asyncio.wait_for(reader.readline(), 5), b"HELLO\n")
+                self.assertEqual(seen, [True])
+                self.assertEqual(zentap.id_endpoint("100 247"), ("192.168.0.247", zentap.PORT))
+            finally:
+                link.cancel()
+                local.close()
+                middle.close()
 
 
 if __name__ == "__main__":

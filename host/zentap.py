@@ -17,12 +17,14 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import unquote, urlencode
+from urllib.request import urlopen
 
 import qrcode
 from cryptography import x509
@@ -34,6 +36,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 import clipboard
+import relay
 
 MAC = sys.platform == "darwin"
 if MAC:
@@ -42,6 +45,8 @@ else:
     from screen_mss import Screen
 
 PORT = 8765
+RELAY = os.environ.get("ZENTAP_RELAY", "")  # адрес своего сервера-посредника; пусто — из интернета только через Tailscale
+RELAYED = set()  # локальные порты соединений, пришедших через посредника
 # Качество картинки: наибольшая ширина кадра и качество JPEG
 QUALITY = {"low": (1280, 50), "normal": (2048, 80), "high": (3840, 92)}  # ширина кадра и качество JPEG
 # confirm включён сразу: пароль из 4 цифр можно подобрать, перехватив один вход в той же сети, а без «Разрешить» чужое устройство всё равно не войдёт
@@ -336,7 +341,7 @@ class Access:
         if device in self.blocked:
             return False
         # из интернета незнакомое устройство входит только после «Разрешить», что бы ни стояло в настройках
-        if device in self.devices or not (self.settings["confirm"] or from_internet(ws.remote_address[0])):
+        if device in self.devices or not (self.settings["confirm"] or from_internet(ws.remote_address[0]) or ws.remote_address[1] in RELAYED):
             if device and device not in self.devices:
                 self.remember(device, name)
             return True
@@ -619,6 +624,104 @@ def computer_id(address):
     return int(ipaddress.IPv4Address(address))
 
 
+def id_endpoint(text):
+    """Куда подключаться по ID: (адрес, порт). 7 цифр — компьютер за посредником."""
+    digits = "".join(c for c in text if c.isdigit())
+    if RELAY and len(digits) == 7 and 0 <= int(digits) - 1_000_000 < 65536:
+        return RELAY, int(digits) - 1_000_000
+    return id_address(text), PORT
+
+
+def internet_id(folder, found):
+    """ID, по которому компьютер виден из интернета: через посредника или Tailscale; None — никак."""
+    try:
+        return 1_000_000 + int((folder / "relay").read_text())
+    except (OSError, ValueError):
+        far = public_address() or far_address(found)
+        return computer_id(far) if far else None
+
+
+_public = {"at": 0.0, "address": None}
+
+
+def public_address():
+    """Адрес этого компьютера в интернете или None. Не ждёт: спрашивает в фоне, не чаще раза в 10 минут."""
+    def ask():
+        found = None
+        # По http: у Python на Mac нет своих сертификатов; соврать тут можно только про наш же адрес.
+        for url in ("http://checkip.amazonaws.com", "http://api.ipify.org"):
+            try:
+                ip = ipaddress.ip_address(urlopen(url, timeout=6).read(64).decode().strip())
+            except (OSError, ValueError):
+                continue
+            if ip.version == 4 and ip.is_global and ip not in FAR:
+                found = str(ip)
+            break
+        _public["address"] = found
+
+    if time.monotonic() - _public["at"] > 600 or not _public["at"]:
+        _public["at"] = time.monotonic()
+        threading.Thread(target=ask, daemon=True).start()
+    return _public["address"]
+
+
+async def relay_link(folder, address, control=relay.CONTROL, local=PORT):
+    """Держит связь с посредником и приводит через него гостей к этому компьютеру."""
+    key_file, port_file = folder / "relay-key", folder / "relay"
+    if not key_file.exists():
+        _write_private(key_file, secrets.token_hex(16).encode())
+    key = key_file.read_text()
+
+    async def bridge(token):
+        try:
+            far_reader, far_writer = await asyncio.open_connection(address, control)
+            far_writer.write(f"DATA {token}\n".encode())
+        except OSError:
+            return
+        near = socket.socket()
+        near.bind(("127.0.0.1", 0))
+        mine = near.getsockname()[1]
+        RELAYED.add(mine)  # до подключения: приём должен знать, что гость из интернета, с первого байта
+        try:
+            near.setblocking(False)
+            await asyncio.get_running_loop().sock_connect(near, ("127.0.0.1", local))
+            near_reader, near_writer = await asyncio.open_connection(sock=near)
+            await asyncio.gather(relay.pipe(far_reader, near_writer), relay.pipe(near_reader, far_writer))
+        except OSError:
+            near.close()
+        finally:
+            far_writer.close()
+            RELAYED.discard(mine)
+
+    bridges = set()  # ссылки хранятся, иначе задачи соберёт сборщик мусора
+    while True:
+        port_file.unlink(missing_ok=True)
+        try:
+            reader, writer = await asyncio.open_connection(address, control)
+            writer.write(f"HELLO {key}\n".encode())
+            while True:
+                try:
+                    line = await asyncio.wait_for(reader.readline(), 25)
+                except TimeoutError:
+                    writer.write(b"PING\n")
+                    await writer.drain()
+                    continue
+                word, _, value = line.decode().strip().partition(" ")
+                if word == "PORT":
+                    port_file.write_text(value)
+                elif word == "OPEN":
+                    task = asyncio.create_task(bridge(value))
+                    bridges.add(task)
+                    task.add_done_callback(bridges.discard)
+                else:
+                    break
+        except OSError:
+            pass
+        finally:
+            port_file.unlink(missing_ok=True)
+        await asyncio.sleep(5)
+
+
 def id_address(text):
     """Адрес компьютера по его ID; ValueError, если это не ID."""
     digits = "".join(c for c in text if c.isdigit())
@@ -750,6 +853,7 @@ async def main(on_ask=None, on_guests=None, on_chat=None):
     link = f"zentap://{address}:{PORT}?" + urlencode({"name": socket.gethostname().removesuffix(".local"), "token": token, "fp": fingerprint})
     async with serve(client, "0.0.0.0", PORT, ssl=tls, process_request=check_token(token), max_size=512 * 1024, compression=None):
         sharing = asyncio.create_task(share_clipboard())  # ссылка хранится, иначе задачу соберёт сборщик мусора
+        far = asyncio.create_task(relay_link(DATA, RELAY)) if RELAY else None  # noqa: F841 — ссылка хранится
         code = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_L)
         code.add_data(link)
         code.print_ascii(invert=True)

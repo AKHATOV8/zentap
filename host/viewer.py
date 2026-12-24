@@ -72,7 +72,8 @@ class Session(threading.Thread):
 
     def __init__(self, computer_id, password="", token=None, folder=zentap.DATA):
         super().__init__(daemon=True)
-        self.address = address_of(computer_id)
+        self.address, self.port = zentap.id_endpoint(computer_id)
+        self.number = int("".join(c for c in computer_id if c.isdigit()))  # ID так, как его ввели
         self.password = "".join(c for c in password.upper() if c.isalnum())
         self.token, self.folder = token, folder
         self.frame = self.error = self.ask = self._ws = self._loop = None
@@ -107,7 +108,7 @@ class Session(threading.Thread):
         except ssl.SSLError:
             self.error = "Ответил другой компьютер, не тот, чей это ID. Подключение отменено."
         except (OSError, TimeoutError):
-            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети. Из другой сети нужен включённый Tailscale на обоих устройствах и «ID через интернет»."
+            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети. Из другой сети вводите «ID через интернет»."
         except Exception as error:  # поток не должен умирать молча
             self.error = f"Соединение прервано: {error}"
         if self._incoming:
@@ -118,7 +119,7 @@ class Session(threading.Thread):
 
     async def _run(self):
         self._loop = asyncio.get_running_loop()
-        target = (self.address, zentap.PORT)
+        target = (self.address, self.port)
         pem = await self._loop.run_in_executor(None, lambda: ssl.get_server_certificate(target, timeout=6))
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
         # Доверяем только этому сертификату, поэтому ключ из пароля не уйдёт подставному компьютеру.
@@ -132,7 +133,7 @@ class Session(threading.Thread):
             "X-Device": zentap.device_id(self.folder),
             "X-Name": quote(socket.gethostname().removesuffix(".local")),
         }
-        url = f"wss://{self.address}:{zentap.PORT}"
+        url = f"wss://{self.address}:{self.port}"
         async with connect(url, ssl=tls, additional_headers=headers, max_size=None, compression=None, open_timeout=8) as ws:
             self._ws = ws
             async for message in ws:
