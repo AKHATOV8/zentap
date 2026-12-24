@@ -8,7 +8,7 @@ import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.4.1"  # меняет release.command — вручную не править
+VERSION = "1.4.2"  # меняет release.command — вручную не править
 HOME = "https://github.com/AKHATOV8/zentap/"
 LATEST = "https://api.github.com/repos/AKHATOV8/zentap/releases/latest"
 FILE = "ZenTap.dmg" if sys.platform == "darwin" else "ZenTap-Setup.exe"
@@ -100,10 +100,9 @@ def prepare(release, app=None):
 
 
 MAC_SWAP = """#!/bin/sh
-# $1 — номер закрывающейся программы, $2 — программа, $3 — открыть ли её после замены
+# $1 — номер закрывающейся программы, $2 — программа (уже новая), $3 — открыть ли её
 while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
 rm -rf "$2.old"
-mv "$2" "$2.old" && mv "$2.new" "$2" && rm -rf "$2.old" || mv "$2.old" "$2"
 [ "$3" = open ] && open "$2"
 """
 WINDOWS_SWAP = """@echo off
@@ -115,9 +114,21 @@ if exist "%LOCALAPPDATA%\\Programs\\ZenTap\\ZenTap.exe" (start "" "%LOCALAPPDATA
 
 
 def launch(ready, pid=None, reopen=True):
-    """Запускает замену программы; сразу после этого программа должна закрыться — замена её ждёт."""
+    """Запускает замену программы; сразу после этого программа должна закрыться — замена её ждёт.
+
+    На Mac сама замена делается здесь же, до закрытия: если система её не разрешит, будет исключение,
+    и старая программа останется на месте — а не молчаливый перезапуск той же версии.
+    """
     folder = Path(tempfile.mkdtemp(prefix="zentap-swap-"))
     if sys.platform == "darwin":
+        new, old = ready.with_name(ready.name + ".new"), ready.with_name(ready.name + ".old")
+        subprocess.run(["/bin/rm", "-rf", str(old)])
+        os.rename(ready, old)  # работающей программе это не мешает: её файлы остаются открытыми
+        try:
+            os.rename(new, ready)
+        except OSError:
+            os.rename(old, ready)
+            raise
         script = folder / "swap.sh"
         script.write_text(MAC_SWAP)
         return subprocess.Popen(["/bin/sh", str(script), str(pid or os.getpid()), str(ready), "open" if reopen else "stay"], start_new_session=True)

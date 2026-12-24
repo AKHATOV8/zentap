@@ -493,10 +493,15 @@ class Main(tk.Tk):
         else:
             self.warning.pack_forget()
         if self.swap:  # обновление скачано и проверено: закрываемся, замена ждёт только этого
-            update.launch(self.swap)
-            self.host.terminate()
-            self.destroy()
-            return
+            try:
+                update.launch(self.swap)
+            except OSError:  # система не дала заменить программу
+                traceback.print_exc()
+                self.swap, self.update_failed = None, True
+            else:
+                self.host.terminate()
+                self.destroy()
+                return
         if self.update_failed:
             self.update_failed = self.updating = None
             self.news.configure(text="Обновление не удалось поставить само. Открываю страницу, где его можно скачать.")
