@@ -548,10 +548,13 @@ class Viewer(tk.Toplevel):
                 self.photo = ImageTk.PhotoImage(self.last.resize(size, Image.BILINEAR))  # ссылка хранится, иначе Tk сотрёт картинку
                 self.canvas.itemconfigure(self.picture, image=self.photo)
                 self.canvas.coords(self.picture, box[0], box[1])
-        if session.input_blocked:
-            self.title(f"ZenTap — {session.address} — тот компьютер не выполняет нажатия: ему нужен «Универсальный доступ»")
+        title = f"ZenTap — {session.address}"
         if session.view_only:
-            self.title(f"ZenTap — {session.address} — только просмотр")
+            title += " — только просмотр"
+        elif session.input_blocked:
+            title += " — тот компьютер не выполняет нажатия: ему нужен «Универсальный доступ»"
+        if session.connected and title != self.title():  # предупреждение гаснет, когда разрешение дали
+            self.title(title)
         self._share_clipboard()
         label = "Звук: вкл" if session.listening else "Звук: выкл"
         if self.sound.text != label:

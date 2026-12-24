@@ -433,5 +433,18 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(p.name for p in (Path(folder) / "in").iterdir()), ["a (2).txt", "a.txt"])  # недокачанный файл убран
 
 
+class NoticeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_warning_clears_when_permission_is_given(self):
+        answers, sent = iter([False, False, True]), []
+
+        class Socket:
+            async def send(self, message):
+                sent.append(message)
+
+        with patch.object(zentap, "input_allowed", lambda: next(answers)):
+            await zentap._tell_when_allowed(Socket(), 0)
+        self.assertEqual(sent, ['"input-ok"'])
+
+
 if __name__ == "__main__":
     unittest.main()

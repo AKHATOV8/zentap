@@ -221,7 +221,7 @@ struct RemoteScreen: View {
                 .padding(10)
         } else if connection.inputBlocked {
             Label(
-                "Компьютер не выполняет нажатия. На Mac включите «Универсальный доступ» для программы, из которой запущен ZenTap, и перезапустите её.",
+                "Компьютер не выполняет нажатия. На Mac включите «Универсальный доступ» для ZenTap — это сообщение исчезнет само.",
                 systemImage: "hand.raised.fill"
             )
             .font(.footnote.weight(.medium))

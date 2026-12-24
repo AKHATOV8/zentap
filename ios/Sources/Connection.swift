@@ -110,6 +110,8 @@ final class Connection {
         switch message {
         case .string("\"no-input\""):
             inputBlocked = true
+        case .string("\"input-ok\""):
+            inputBlocked = false
         case .string("\"view-only\""):
             viewOnly = true
         case .string("\"no-audio\""):

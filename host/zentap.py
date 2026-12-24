@@ -43,7 +43,7 @@ else:
 
 PORT = 8765
 # Качество картинки: наибольшая ширина кадра и качество JPEG
-QUALITY = {"low": (1280, 45), "normal": (1600, 60), "high": (2560, 85)}
+QUALITY = {"low": (1280, 50), "normal": (2048, 80), "high": (3840, 92)}  # ширина кадра и качество JPEG
 DEFAULTS = {"quality": "normal", "view_only": False, "confirm": False}
 SAVE = Path.home() / "Downloads" / "ZenTap"  # сюда складываются принятые файлы
 CHUNK = 96 * 1024  # файл идёт частями такого размера
@@ -178,7 +178,8 @@ def _jpeg(screen, quality):
     if image is None:
         return None
     out = io.BytesIO()
-    image.save(out, "JPEG", quality=quality)
+    # Начиная с «Обычной» цвет не огрубляем: иначе мелкий текст на экране выходит мутным
+    image.save(out, "JPEG", quality=quality, subsampling=0 if quality >= 80 else 2)
     return out.getvalue()
 
 
@@ -357,6 +358,13 @@ async def _send_screen(ws, screen, control, ready, worker, quality):
         await ws.close(1011, "screen capture failed")
 
 
+async def _tell_when_allowed(ws, seconds=2):
+    """Ждёт, пока хозяин даст разрешение на управление, и сообщает об этом: предупреждение на том конце гаснет."""
+    while not input_allowed():
+        await asyncio.sleep(seconds)
+    await ws.send('"input-ok"')
+
+
 SOUND = b"A"  # первый байт сообщения со звуком; кадр экрана (JPEG) начинается с 0xFF
 
 
@@ -384,7 +392,7 @@ async def client(ws):
     loop = asyncio.get_running_loop()
     # Один поток на подключение: захват экрана Windows привязан к потоку.
     worker = ThreadPoolExecutor(1)
-    screen = sender = control = incoming = sending = sound = None
+    screen = sender = control = incoming = sending = sound = granted = None
     try:
         headers = ws.request.headers
         name = unquote(headers.get("X-Name", ""))[:40] or ws.remote_address[0]
@@ -403,6 +411,7 @@ async def client(ws):
         if not view_only and not input_allowed():
             # Без разрешения macOS молча выбрасывает нажатия; пусть телефон скажет об этом.
             await ws.send('"no-input"')
+            granted = asyncio.create_task(_tell_when_allowed(ws))
         ready = asyncio.Event()
         ready.set()
         sender = asyncio.create_task(_send_screen(ws, screen, control, ready, worker, quality))
@@ -446,7 +455,7 @@ async def client(ws):
             control.release()
         if incoming:
             incoming.cancel()
-        for task in (sender, sending, sound):
+        for task in (sender, sending, sound, granted):
             if task:
                 task.cancel()
         if screen:

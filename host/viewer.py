@@ -128,6 +128,8 @@ class Session(threading.Thread):
                     self.waiting = True
                 elif message == '"no-input"':
                     self.input_blocked = True
+                elif message == '"input-ok"':
+                    self.input_blocked = False
                 elif message == '"view-only"':
                     self.view_only = True
                 elif message == '"no-audio"':
