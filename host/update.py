@@ -8,7 +8,7 @@ import subprocess
 import sys
 import urllib.request
 
-VERSION = "1.6.1"  # меняет release.command — вручную не править
+VERSION = "1.6.2"  # меняет release.command — вручную не править
 HOME = "https://github.com/AKHATOV8/zentap/"
 LATEST = "https://api.github.com/repos/AKHATOV8/zentap/releases/latest"
 FILE = "ZenTap.dmg" if sys.platform == "darwin" else "ZenTap-Setup.exe"
@@ -56,6 +56,11 @@ def downloaded():
 def automatic(release):
     """Можно ли поставить это обновление самим: нужна установленная программа, прямой файл и его контрольная сумма."""
     return bool(getattr(sys, "frozen", False) and release[1].endswith("/" + FILE) and release[4].startswith("sha256:"))
+
+
+def install_now(release, guests, viewing, tried):
+    """Ставить ли новую версию самой, без нажатия: только когда это никому не помешает и ещё не пробовали."""
+    return bool(release) and automatic(release) and not tried and not guests and not viewing
 
 
 def team(app):

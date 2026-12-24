@@ -534,6 +534,21 @@ class UpdateTest(unittest.TestCase):
         self.assertGreater(update.numbers("v9.10.0"), update.numbers("9.9.9"))
 
 
+class InstallNowTest(unittest.TestCase):
+    def test_updates_itself_only_when_nobody_is_disturbed(self):
+        import update
+
+        release = ("9.9.9", "https://example.com", "", 1)
+        with patch.object(update, "automatic", return_value=True):
+            self.assertTrue(update.install_now(release, [], False, False))
+            self.assertFalse(update.install_now(release, [{"name": "iPhone"}], False, False))  # кто-то управляет компьютером
+            self.assertFalse(update.install_now(release, [], True, False))  # сами управляем другим компьютером
+            self.assertFalse(update.install_now(release, [], False, True))  # уже пробовали и не вышло
+            self.assertFalse(update.install_now(None, [], False, False))
+        with patch.object(update, "automatic", return_value=False):
+            self.assertFalse(update.install_now(release, [], False, False))  # эту сборку сама заменить не может
+
+
 class UpdateEnvironmentTest(unittest.TestCase):
     def test_new_version_does_not_inherit_the_old_program_folder(self):
         import update

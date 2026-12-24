@@ -517,6 +517,7 @@ class Main(tk.Tk):
         self.warning.configure(cursor="hand2", font=(FONT, 12, "bold"))
         self.warning.bind("<Button-1>", lambda event: self._open_settings())
         self.fresh = None  # (версия, ссылка, что нового), когда вышло обновление
+        self.auto_tried = self.by_hand = False  # сама ставит версию один раз; не вышло — дальше только по нажатию
         self.news = self._note(mine, "", INDIGO)
         self.news.configure(cursor="hand2", font=(FONT, 12, "bold"))
         self.news.bind("<Button-1>", lambda event: self._update())
@@ -732,12 +733,19 @@ class Main(tk.Tk):
                 return
         if self.update_failed:
             self.update_failed = self.updating = None
-            self.news.configure(text="Обновление не удалось поставить само. Открываю страницу, где его можно скачать.")
-            webbrowser.open(self.fresh[1])
+            if self.by_hand:
+                self.news.configure(text="Обновление не удалось поставить само. Открываю страницу, где его можно скачать.")
+                webbrowser.open(self.fresh[1])
+            else:  # никто не нажимал: страницу без спроса не открываем
+                self.news.configure(text=f"Вышла версия {self.fresh[0]}, но сама она не поставилась. Нажмите, чтобы обновить.")
         elif self.updating:
             percent = f" {min(99, update.downloaded() * 100 // self.fresh[3])}%" if self.fresh[3] else ""
             self.news.configure(text=f"Скачиваю версию {self.fresh[0]}…{percent} Программа перезапустится сама.")
-        elif self.fresh and not self.news.winfo_ismapped():
+        elif update.install_now(self.fresh, self.guests, any(isinstance(w, Viewer) for w in self.winfo_children()), self.auto_tried):
+            self.auto_tried = True
+            self.news.pack(anchor="w", pady=(10, 0))
+            self._update(by_hand=False)
+        elif self.fresh and not self.news.winfo_ismapped() and (self.auto_tried or not update.automatic(self.fresh)):
             notes = f"\nЧто нового: {self.fresh[2]}" if self.fresh[2] else ""
             action = "Нажмите — обновится само." if update.automatic(self.fresh) else "Нажмите, чтобы скачать."
             self.news.configure(text=f"Вышла версия {self.fresh[0]} — у вас {update.VERSION}. {action}{notes}")
@@ -755,10 +763,11 @@ class Main(tk.Tk):
         if notice(self, "↑", "Доступно обновление", text, "Обновить" if auto else "Скачать", "Позже", badge=f"версия {version}", color=MINT):
             self._update()
 
-    def _update(self):
-        """Одно нажатие: скачать, проверить, заменить программу и открыть её снова."""
+    def _update(self, by_hand=True):
+        """Скачать, проверить, заменить программу и открыть её снова — по нажатию или самой, когда вышла версия."""
         if not self.fresh or self.updating:
             return
+        self.by_hand = by_hand
         if not update.automatic(self.fresh):
             webbrowser.open(self.fresh[1])
         elif self.guests:
