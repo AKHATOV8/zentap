@@ -576,8 +576,7 @@ class Main(tk.Tk):
             if address != self.address:
                 self.address = address
                 self._show(self.id_field, zentap.show_id(zentap.computer_id(address)))
-                self._say("Сеть сменилась — у этого компьютера новый ID. Вводите на телефоне его.", MUTED)
-                self.restart_host()
+                self._say("Сеть сменилась — у этого компьютера новый ID. Вводите на телефоне его.", MUTED)  # приём подключений слушает все сети сразу, перезапуск оборвал бы работающее устройство
         problems = []
         if self.host.poll() is not None:
             self.guests = []  # приём подключений не работает — значит, никто не подключён

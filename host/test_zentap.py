@@ -18,6 +18,10 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 import viewer
 import zentap
 
+assert zentap.DEFAULTS["confirm"]  # в программе новое устройство без «Разрешить» не входит
+# Остальные тесты — про связь, а не про разрешение (его проверяют тесты с confirm = True), поэтому здесь запрос выключен
+zentap.DEFAULTS["confirm"] = zentap.access.settings["confirm"] = False
+
 
 class FakeScreen:
     box = (0, 0, 1000, 500)
