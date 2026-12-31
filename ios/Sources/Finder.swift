@@ -60,22 +60,23 @@ nonisolated enum Finder {
         }
     }
 
-    /// Адреса соседей по Wi-Fi и по раздаче интернета с телефона; мобильная сеть и VPN не подходят.
-    private static func neighbours() -> [String] {
+    /// Адреса телефона в Wi-Fi и в раздаче интернета; мобильная сеть и VPN не подходят.
+    static func homeAddresses() -> [String] {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { return [] }
         defer { freeifaddrs(list) }
-        var networks: [UInt32] = []
-        for item in sequence(first: list, next: { $0?.pointee.ifa_next }) {
-            guard let entry = item?.pointee, let raw = entry.ifa_addr, raw.pointee.sa_family == UInt8(AF_INET) else { continue }
+        return sequence(first: list, next: { $0?.pointee.ifa_next }).compactMap { item in
+            guard let entry = item?.pointee, let raw = entry.ifa_addr, raw.pointee.sa_family == UInt8(AF_INET) else { return nil }
             let name = String(cString: entry.ifa_name)
-            guard name.hasPrefix("en") || name.hasPrefix("bridge") else { continue }
+            guard name.hasPrefix("en") || name.hasPrefix("bridge") else { return nil }
             let address = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
-            if isHome(address), !networks.contains(address >> 8) { networks.append(address >> 8) }
+            return isHome(address) ? "\(address >> 24).\(address >> 16 & 255).\(address >> 8 & 255).\(address & 255)" : nil
         }
-        return networks.flatMap { network in
-            (UInt32(1)...254).map { "\(network >> 16).\(network >> 8 & 255).\(network & 255).\($0)" }
-        }
+    }
+
+    private static func neighbours() -> [String] {
+        let networks = Set(homeAddresses().map { $0.split(separator: ".").prefix(3).joined(separator: ".") })
+        return networks.flatMap { network in (1...254).map { "\(network).\($0)" } }
     }
 
     /// Домашние сети: 192.168.x.x, 10.x.x.x и 172.16–31.x.x.

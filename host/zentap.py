@@ -25,7 +25,6 @@ from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import unquote, urlencode
-from urllib.request import urlopen
 
 import qrcode
 from PIL import ImageChops
@@ -38,7 +37,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 import clipboard
-import relay
+import far
 
 MAC = sys.platform == "darwin"
 if MAC:
@@ -47,8 +46,7 @@ else:
     from screen_mss import Screen
 
 PORT = 8765
-RELAY = os.environ.get("ZENTAP_RELAY", "")  # адрес своего сервера-посредника; пусто — из интернета только через Tailscale
-RELAYED = set()  # локальные порты соединений, пришедших через посредника
+RELAYED = set()  # локальные порты гостей, пришедших через интернет (см. far.py)
 # Качество картинки: наибольшая ширина кадра и качество JPEG
 QUALITY = {"low": (1280, 50), "normal": (2560, 80), "high": (3840, 92)}  # ширина кадра и качество JPEG
 # confirm включён сразу: пароль из 4 цифр можно подобрать, перехватив один вход в той же сети, а без «Разрешить» чужое устройство всё равно не войдёт
@@ -456,14 +454,16 @@ class Frames:
 
 
 async def _send_frames(ws, screen, ready, worker, quality):
-    """Следующий кадр уходит только после ответа телефона, поэтому задержка не копится."""
+    """Кадр уходит, только если на прошлые уже ответили, поэтому задержка не копится. ready — сколько кадров можно послать."""
     loop, frames = asyncio.get_running_loop(), Frames(screen, quality, "X-Patch" in ws.request.headers)
+    if ws.remote_address[1] in RELAYED:
+        frames.LIGHT = 960, 45
     while True:
-        await ready.wait()
+        await ready.acquire()
         if frame := await loop.run_in_executor(worker, frames.next):
-            ready.clear()
             await ws.send(frame)
         else:
+            ready.release()
             await asyncio.sleep(1 / 60)
 
 
@@ -523,7 +523,7 @@ async def _send_sound(ws, screen):
 async def _obey(ws, command, name, view_only, screen, control, ready, incoming, sending, sound, chatted):
     """Выполняет одну команду устройства; возвращает то, что помнится между командами."""
     if command["t"] == "ready":
-        ready.set()
+        ready.release()
     elif command["t"] == "answer":
         access.answer(command["id"], command["ok"])
     elif command["t"] == "audio":  # слушать можно и в режиме «только просмотр»
@@ -581,6 +581,9 @@ async def client(ws):
         access.connected.add(ws)
         access.guests()
         width, quality = QUALITY[access.settings["quality"]]
+        far_away = ws.remote_address[1] in RELAYED
+        if far_away:  # через интернет — картинка легче, иначе кадр идёт дольше секунды
+            width, quality = min(width, 1920), min(quality, 70)
         view_only = access.settings["view_only"]
         screen = await loop.run_in_executor(worker, Screen, width)
         control = Input(screen.box, Mouse(), Keyboard())
@@ -592,8 +595,7 @@ async def client(ws):
             # Без разрешения macOS молча выбрасывает нажатия; пусть телефон скажет об этом.
             await ws.send('"no-input"')
             granted = asyncio.create_task(_tell_when_allowed(ws))
-        ready = asyncio.Event()
-        ready.set()
+        ready = asyncio.Semaphore(3 if far_away else 1)  # через интернет ответ идёт долго: шлём до трёх кадров вперёд
         sender = asyncio.create_task(_send_screen(ws, screen, control, ready, worker, quality))
         async for message in ws:
             try:
@@ -624,7 +626,7 @@ async def client(ws):
 def check_token(token, clock=time.monotonic):
     """Проверка ключа при подключении. После 5 неверных попыток подряд вход закрывается:
     сначала на 5 минут, затем вдвое дольше, но не больше часа. Верный вход всё обнуляет."""
-    # shortcut: пароль из 4 цифр при таком темпе перебирают в среднем за полтора месяца — годится для домашней сети, не для интернета
+    # shortcut: пароль из 4 цифр при таком темпе перебирают в среднем за полтора месяца; из интернета и тогда нужно «Разрешить»
     expected = f"Bearer {token}".encode()
     seen = {}  # адрес → [неверных подряд, закрыто до, следующая пауза]: чужой адрес не закрывает вход хозяину
 
@@ -633,6 +635,8 @@ def check_token(token, clock=time.monotonic):
         if len(seen) > 10_000:
             seen.clear()
         address = connection.remote_address[0]
+        if connection.remote_address[1] in RELAYED and request.headers.get("X-Device") in access.devices:
+            address = request.headers["X-Device"]  # все из интернета видны как один адрес: чужие ошибки не закрывают вход своему устройству
         entry = seen.setdefault(address, [0, 0, 300])
         if clock() < entry[1]:
             return connection.respond(HTTPStatus.TOO_MANY_REQUESTS, "too many attempts\n")
@@ -756,106 +760,6 @@ async def find(number, hosts=None):
     return None
 
 
-def id_endpoint(text):
-    """Куда подключаться по ID: (адрес, порт). 7 цифр — компьютер за посредником."""
-    digits = "".join(c for c in text if c.isdigit())
-    if RELAY and len(digits) == 7 and 0 <= int(digits) - 1_000_000 < 65536:
-        return RELAY, int(digits) - 1_000_000
-    return id_address(text), PORT
-
-
-def internet_id(folder, found):
-    """ID, по которому компьютер виден из интернета: через посредника или Tailscale; None — никак."""
-    try:
-        return 1_000_000 + int((folder / "relay").read_text())
-    except (OSError, ValueError):
-        far = public_address() or far_address(found)
-        return computer_id(far) if far else None
-
-
-_public = {"at": 0.0, "address": None}
-
-
-def public_address():
-    """Адрес этого компьютера в интернете или None. Не ждёт: спрашивает в фоне, не чаще раза в 10 минут."""
-    def ask():
-        found = None
-        # По http: у Python на Mac нет своих сертификатов; соврать тут можно только про наш же адрес.
-        for url in ("http://checkip.amazonaws.com", "http://api.ipify.org"):
-            try:
-                ip = ipaddress.ip_address(urlopen(url, timeout=6).read(64).decode().strip())
-            except (OSError, ValueError):
-                continue
-            if ip.version == 4 and ip.is_global and ip not in FAR:
-                found = str(ip)
-            break
-        else:
-            return  # никто не ответил: прежний адрес остаётся
-        _public["address"] = found
-
-    if time.monotonic() - _public["at"] > 600 or not _public["at"]:
-        _public["at"] = time.monotonic()
-        threading.Thread(target=ask, daemon=True).start()
-    return _public["address"]
-
-
-async def relay_link(folder, address, control=relay.CONTROL, local=PORT):
-    """Держит связь с посредником и приводит через него гостей к этому компьютеру."""
-    key_file, port_file = folder / "relay-key", folder / "relay"
-    if not key_file.exists():
-        _write_private(key_file, secrets.token_hex(16).encode())
-    key = key_file.read_text()
-
-    async def bridge(token):
-        try:
-            far_reader, far_writer = await asyncio.open_connection(address, control)
-            far_writer.write(f"DATA {token}\n".encode())
-        except OSError:
-            return
-        near = socket.socket()
-        near.bind(("127.0.0.1", 0))
-        mine = near.getsockname()[1]
-        RELAYED.add(mine)  # до подключения: приём должен знать, что гость из интернета, с первого байта
-        try:
-            near.setblocking(False)
-            await asyncio.get_running_loop().sock_connect(near, ("127.0.0.1", local))
-            near_reader, near_writer = await asyncio.open_connection(sock=near)
-            await asyncio.gather(relay.pipe(far_reader, near_writer), relay.pipe(near_reader, far_writer))
-        except OSError:
-            near.close()
-        finally:
-            far_writer.close()
-            RELAYED.discard(mine)
-
-    bridges = set()  # ссылки хранятся, иначе задачи соберёт сборщик мусора
-    while True:
-        port_file.unlink(missing_ok=True)
-        try:
-            reader, writer = await asyncio.open_connection(address, control)
-            writer.write(f"HELLO {key}\n".encode())
-            while True:
-                try:
-                    line = await asyncio.wait_for(reader.readline(), 25)
-                except TimeoutError:
-                    writer.write(b"PING\n")
-                    await writer.drain()
-                    continue
-                word, _, value = line.decode().strip().partition(" ")
-                if word == "PORT":
-                    port_file.write_text(value)
-                elif word == "OPEN":
-                    task = asyncio.create_task(bridge(value))
-                    bridges.add(task)
-                    task.add_done_callback(bridges.discard)
-                else:
-                    break
-        except OSError:
-            pass
-        finally:
-            port_file.unlink(missing_ok=True)
-        await asyncio.sleep(5)
-
-
 def id_address(text):
     """Адрес компьютера по его ID; ValueError, если это не ID."""
     digits = "".join(c for c in text if c.isdigit())
@@ -958,13 +862,13 @@ def addresses():
     return candidates or ["127.0.0.1"]
 
 
+def home_addresses():
+    """Адреса этого компьютера в домашних сетях."""
+    return [a for a in dict.fromkeys(addresses()) if any(ipaddress.ip_address(a) in home for home in HOME)]
+
+
 def lan_address():
     return pick_address(addresses())
-
-
-def far_address(candidates):
-    """Адрес Tailscale из списка адресов компьютера или None: по нему подключаются через интернет."""
-    return next((a for a in candidates if ipaddress.ip_address(a) in FAR), None)
 
 
 def ask_mac_permissions():
@@ -996,7 +900,7 @@ async def main(on_ask=None, on_guests=None, on_chat=None):
     link = f"zentap://{address}:{PORT}?" + urlencode({"name": socket.gethostname().removesuffix(".local"), "token": token, "fp": fingerprint})
     async with serve(client, "0.0.0.0", PORT, ssl=tls, process_request=check_token(token), max_size=512 * 1024, compression=None):
         sharing = asyncio.create_task(share_clipboard())  # ссылка хранится, иначе задачу соберёт сборщик мусора
-        far = asyncio.create_task(relay_link(DATA, RELAY)) if RELAY else None  # noqa: F841 — ссылка хранится
+        internet = asyncio.create_task(far.welcome_always(DATA / "identity.pem", permanent_id(fingerprint), PORT, RELAYED, home_addresses))
         code = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_L)
         code.add_data(link)
         code.print_ascii(invert=True)
@@ -1005,7 +909,7 @@ async def main(on_ask=None, on_guests=None, on_chat=None):
         print(f"    Пароль:  {show_password(password)}\n")
         print("Никому их не показывайте: они дают полный доступ к компьютеру.")
         print("Остановить: Ctrl+C")
-        await asyncio.gather(sharing, asyncio.Future())
+        await asyncio.gather(sharing, internet)
 
 
 if __name__ == "__main__":

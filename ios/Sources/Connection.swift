@@ -83,15 +83,26 @@ final class Connection {
         refused = false
         var pairing = pairing
         while !Task.isCancelled && !denied && !refused {
-            await connect(pairing)
-            // Компьютеру достался другой адрес: ищем его по сертификату, вход и пароль остаются прежними
-            if unreached, !Task.isCancelled, Finder.isHome(pairing.address) {
-                let fingerprint = pairing.fingerprint
-                if let found = await Finder.find({ $0 == fingerprint }), !Task.isCancelled,
-                   found.address != pairing.address, let moved = pairing.moved(to: found.address) {
-                    pairing = moved
-                    moved.save()
-                    continue
+            let first = state == .connecting
+            // Без Wi-Fi домашний адрес недоступен, а у вошедшего через интернет его и нет: сразу ищем дорогу
+            let lost = pairing.address == Pairing.away || (Finder.isHome(pairing.address) && Finder.homeAddresses().isEmpty)
+            if !lost { await connect(pairing) }
+            if lost || (unreached && Finder.isHome(pairing.address)), !Task.isCancelled {
+                if first { state = .connecting }  // ещё ищем, об ошибке говорить рано
+                // Компьютеру достался другой адрес или мы не дома: ищем его по сертификату, вход и пароль остаются прежними
+                switch await Internet.route(to: Pairing.permanentID(pairing.fingerprint)) {
+                case .home(let address, let fingerprint) where fingerprint == pairing.fingerprint && address != pairing.address:
+                    if !Task.isCancelled, let moved = pairing.moved(to: address) {
+                        pairing = moved
+                        moved.save()
+                        continue
+                    }
+                case .far(let road):
+                    if !Task.isCancelled, let there = pairing.moved(to: Pairing.away, port: road.port) { await connect(there) }
+                    road.close()
+                case nil where !Task.isCancelled:
+                    state = .failed(Self.noAnswerText)
+                default: break
                 }
             }
             try? await Task.sleep(for: .seconds(2))
@@ -365,7 +376,7 @@ final class Connection {
         return noAnswerText
     }
 
-    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и телефон подключён к той же сети Wi-Fi, а не к мобильному интернету."
+    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и что интернет есть и там, и на телефоне."
 }
 
 /// Доверяет только тому сертификату, отпечаток которого был в QR-коде.

@@ -15,6 +15,7 @@ from urllib.parse import quote
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+import far
 import sound
 import zentap
 
@@ -79,8 +80,9 @@ class Session(threading.Thread):
         super().__init__(daemon=True)
         digits = "".join(c for c in computer_id if c.isdigit())
         self.permanent = len(digits) == 9  # адрес такого компьютера ищем в сети, остальные ID — сам адрес
-        self.address, self.port = (None, zentap.PORT) if self.permanent else zentap.id_endpoint(computer_id)
+        self.address, self.port = (None if self.permanent else zentap.id_address(computer_id)), zentap.PORT
         self.number = int(digits)
+        self.road = None  # дорога через интернет, если идём по ней
         self.guests = []  # адреса тех, кто управляет этим компьютером: к ним подключаться нельзя
         self.password = "".join(c for c in password.upper() if c.isalnum())
         self.token, self.folder = token, folder
@@ -120,7 +122,7 @@ class Session(threading.Thread):
         except ssl.SSLError:
             self.error = "Ответил другой компьютер, не тот, чей это ID. Подключение отменено."
         except (OSError, TimeoutError):
-            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети. Из другой сети вводите «ID через интернет»."
+            self.error = "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что у обоих компьютеров есть интернет."
         except Exception as error:  # поток не должен умирать молча
             self.error = f"Соединение прервано: {error}"
         if self._incoming:
@@ -130,12 +132,22 @@ class Session(threading.Thread):
             self._player = None
 
     async def _run(self):
+        try:
+            await self._talk()
+        finally:
+            if self.road:
+                self.road.close()
+
+    async def _talk(self):
         self._loop = asyncio.get_running_loop()
         if self.permanent:
             self.address = await zentap.find(self.number)
-            if not self.address:
-                raise OSError("в этой сети такого компьютера нет")
-            if reason := impossible(self.address, self.guests):
+            if not self.address:  # дома нет — идём через интернет
+                self.road = await far.reach(self.number, zentap.permanent_id, zentap.home_addresses())
+                if not self.road:
+                    raise OSError("компьютер не отозвался")
+                self.address, self.port = "127.0.0.1", self.road.port
+            if not self.road and (reason := impossible(self.address, self.guests)):
                 raise Impossible(reason)
         target = (self.address, self.port)
         pem = await self._loop.run_in_executor(None, lambda: ssl.get_server_certificate(target, timeout=6))

@@ -1,5 +1,6 @@
 # 48.0.1 — последняя версия с готовой сборкой для Mac на Intel
 cryptography==48.0.1
+aioquic==1.10.0
 mss==10.2.0
 pillow==13.0.0
 pynput==1.8.2

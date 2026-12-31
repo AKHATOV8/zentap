@@ -1,6 +1,5 @@
 """Приложение ZenTap для Mac и Windows: показывает ID и пароль этого компьютера
 и подключается к другим компьютерам. Запуск: python app.py"""
-import ipaddress
 import asyncio
 import io
 import json
@@ -589,12 +588,8 @@ class Main(tk.Tk):
         mine = self._card(cards, "Этот компьютер", side="left", anchor="n")
         self.id_field = self._value(mine, "ID", zentap.show_id(self.number), self._refresh_id)
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password), self._refresh_password)
-        self._note(mine, "Введите их в ZenTap на iPhone или втором компьютере в той же сети Wi-Fi. Никому не показывайте: они дают полный доступ.").pack(anchor="w", pady=(20, 9))
-        self.far = None  # ID для подключения через интернет: через посредника или Tailscale
-        self.network = None  # (адрес, ID через интернет), только что прочитанные в фоне
-        self.far_note = self._note(mine, "", INDIGO)
-        self.far_note.configure(cursor="hand2")
-        self.far_note.bind("<Button-1>", lambda event: self._copy_far())
+        self._note(mine, "Введите их в ZenTap на iPhone или втором компьютере — дома или через интернет. Никому не показывайте: они дают полный доступ.").pack(anchor="w", pady=(20, 9))
+        self.network = None  # адрес в сети, только что прочитанный в фоне
 
         other = self._card(cards, "Управлять другим компьютером", side="right", anchor="n")
         self.id_entry = self._entry(other, "ID компьютера")
@@ -672,31 +667,6 @@ class Main(tk.Tk):
         self._show(self.id_field, zentap.show_id(self.number))
         self.restart_host()
         self._say("Новый ID готов, прежний больше не действует. На телефоне войдите заново.", MUTED)
-
-    def _show_far(self, copied=False):
-        """Строка «ID через интернет»: видна, пока на компьютере включён Tailscale."""
-        if self.far:
-            number = zentap.show_id(self.far)
-            self.far_note.configure(text=f"ID через интернет: {number}" + (" — скопирован." if copied else ". Работает из любой сети" + self._far_condition() + ". Нажмите, чтобы скопировать."))
-            self.far_note.pack(anchor="w")
-        else:
-            self.far_note.pack_forget()
-
-    def _far_condition(self):
-        """Что нужно, чтобы ID через интернет работал: зависит от того, как компьютер виден снаружи."""
-        if self.far < 10_000_000:  # через посредника
-            return ""
-        if ipaddress.ip_address(zentap.id_address(str(self.far))) in zentap.FAR:
-            return ", когда Tailscale включён и на втором устройстве"
-        return f", когда на роутере открыт порт {zentap.PORT} на адрес {self.address}"
-
-    def _copy_far(self):
-        if not self.far:  # Tailscale выключили, пока тянулись к строке
-            return
-        self.clipboard_clear()
-        self.clipboard_append(str(self.far))
-        self._show_far(copied=True)
-        self.after(1400, self._show_far)
 
     def _refresh_password(self):
         self.show_password(zentap.new_password(zentap.DATA, len(self.password_field.get().replace(" ", "")) > 4))
@@ -786,12 +756,7 @@ class Main(tk.Tk):
             self.looked = time.monotonic()
             threading.Thread(target=self._look_at_network, daemon=True).start()  # в фоне: окно не замирает, если система отвечает долго
         if self.network:
-            (address, far), self.network = self.network, None
-            if far != self.far:
-                self.far = far
-                self._show_far()
-            if address != self.address:
-                self.address = address
+            self.address, self.network = self.network, None
         problems = []
         if self.host.poll() is not None:
             self.guests = []  # приём подключений не работает — значит, никто не подключён
@@ -851,7 +816,7 @@ class Main(tk.Tk):
     def _look_at_network(self):
         try:  # окно рисует только главный поток, поэтому здесь лишь запоминаем ответ
             found = zentap.addresses()
-            self.network = zentap.pick_address(found), zentap.internet_id(zentap.DATA, found)
+            self.network = zentap.pick_address(found)
         except OSError:  # сети сейчас нет вовсе — ждём, пока появится
             pass
 
@@ -976,7 +941,7 @@ class Main(tk.Tk):
             return
         self.session.guests = [guest["address"] for guest in self.guests]
         # свои адреса берём уже известные: новый запрос сети без сети упал бы и оставил кнопку нерабочей
-        own = [self.address] + ([zentap.id_address(str(self.far))] if self.far and self.far >= 10_000_000 else [])
+        own = [self.address]
         if reason := viewer.impossible("127.0.0.1" if self.session.number == self.number else self.session.address, self.session.guests, own):
             self.session = None
             self._say(reason)

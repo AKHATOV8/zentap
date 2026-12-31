@@ -40,17 +40,8 @@ struct Pairing: Equatable {
         case unreachable
     }
 
-    /// Адрес своего сервера-посредника, тот же, что RELAY в host/zentap.py; пусто — посредника нет.
-    nonisolated static let relay = ""
-
-    /// Куда подключаться по ID: 7 цифр — компьютер за посредником, остальное — адрес в сети.
-    nonisolated static func endpoint(fromID id: String) -> (address: String, port: Int)? {
-        let digits = id.filter(\.isNumber)
-        if !relay.isEmpty, digits.count == 7, let number = Int(digits), (1_000_000..<1_065_536).contains(number) {
-            return (relay, number - 1_000_000)
-        }
-        return address(fromID: id).map { ($0, 8765) }
-    }
+    /// Вошли через интернет: домашний адрес компьютера ещё неизвестен.
+    nonisolated static let away = "127.0.0.1"
 
     /// Постоянный ID компьютера, 9 цифр: получается из его сертификата, как permanent_id в host/zentap.py.
     nonisolated static func permanentID(_ fingerprint: String) -> Int {
@@ -58,9 +49,10 @@ struct Pairing: Equatable {
     }
 
     /// Тот же компьютер по новому адресу: сеть сменилась, а вход остаётся.
-    func moved(to address: String) -> Pairing? {
+    func moved(to address: String, port: Int = 8765) -> Pairing? {
         var parts = URLComponents(url: link, resolvingAgainstBaseURL: false)
         parts?.host = address
+        parts?.port = port
         return parts?.url.flatMap(Pairing.init)
     }
 
@@ -109,26 +101,27 @@ struct Pairing: Equatable {
     }
 
     static func enter(id: String, password: String) async -> Result<Pairing, EntryError> {
-        let address: String, port: Int, fingerprint: String
+        let address: String, fingerprint: String
         let digits = id.filter(\.isNumber)
         if digits.count == 9, let number = Int(digits) {
-            var found: (address: String, fingerprint: String)?
-            for _ in 0..<2 where found == nil {  // спящий Wi-Fi и вопрос системы о локальной сети съедают первый обход
-                found = await Finder.find { permanentID($0) == number }
+            switch await Internet.route(to: number) {
+            case .home(let found, let its): (address, fingerprint) = (found, its)
+            case .far(let road):
+                road.close()  // управление построит свою дорогу: её компьютер впускает одну
+                (address, fingerprint) = (away, road.fingerprint)
+            case nil: return .failure(.unreachable)
             }
-            guard let found else { return .failure(.unreachable) }
-            (address, port, fingerprint) = (found.address, 8765, found.fingerprint)
         } else {
-            guard let known = endpoint(fromID: id) else { return .failure(.badID) }
-            guard let answer = await CertificateReader.fingerprint(of: known.address, port: known.port) else { return .failure(.unreachable) }
-            (address, port, fingerprint) = (known.address, known.port, answer)
+            guard let known = self.address(fromID: id) else { return .failure(.badID) }
+            guard let answer = await CertificateReader.fingerprint(of: known, port: 8765) else { return .failure(.unreachable) }
+            (address, fingerprint) = (known, answer)
         }
         let password = password.uppercased().filter { $0.isLetter || $0.isNumber }
         let token = await Task.detached { proof(password: password, fingerprint: fingerprint) }.value
         var link = URLComponents()
         link.scheme = "zentap"
         link.host = address
-        link.port = port
+        link.port = 8765
         link.queryItems = [
             URLQueryItem(name: "name", value: "ID \(id.filter(\.isNumber))"),
             URLQueryItem(name: "token", value: token),

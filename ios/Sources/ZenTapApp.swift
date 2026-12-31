@@ -175,7 +175,7 @@ struct WelcomeView: View {
                 .sensoryFeedback(.success, trigger: succeeded) { _, new in new }
                 .sensoryFeedback(.selection, trigger: focus)
 
-                Text("ID и пароль показывает ZenTap на компьютере. ID постоянный: телефон сам найдёт компьютер в своей сети Wi-Fi. Из другой сети вводите «ID через интернет». Можно и просто навести «Камеру» на QR-код.")
+                Text("ID и пароль показывает ZenTap на компьютере. ID постоянный и работает откуда угодно: дома и через интернет. Можно и просто навести «Камеру» на QR-код.")
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .multilineTextAlignment(.center)
@@ -266,7 +266,7 @@ struct WelcomeView: View {
                 withAnimation(.smooth(duration: 0.25)) {
                     problem = reason == .badID
                         ? "Проверьте ID: это число из окна ZenTap на компьютере."
-                        : "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что вы в одной сети Wi-Fi. Из другой сети вводите «ID через интернет»."
+                        : "Компьютер с таким ID не отвечает. Проверьте ID, что ZenTap на нём запущен и что интернет есть и там, и на телефоне."
                     failed = .id
                     isBusy = false
                 }
