@@ -14,6 +14,7 @@ final class Connection {
 
     private(set) var state = State.connecting
     private(set) var frame: UIImage?
+    @ObservationIgnored private let canvas = Canvas()
     /// Положение курсора в долях экрана, 0…1.
     private(set) var cursor = CGPoint(x: 0.5, y: 0.5)
     /// Компьютер показывает экран, но система не даёт ему выполнять нажатия.
@@ -71,15 +72,28 @@ final class Connection {
     static let kickedText = "Хозяин компьютера отключил вас."
 
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
-    /// Компьютер не ответил на подключение за 8 секунд.
+    /// Компьютер не ответил на подключение вовремя.
     @ObservationIgnored private var timedOut = false
+    /// По этому адресу наш компьютер не ответил вовсе.
+    @ObservationIgnored private var unreached = false
 
     /// Держит связь, пока задачу не отменят; после обрыва подключается снова.
     func run(_ pairing: Pairing) async {
         denied = false
         refused = false
+        var pairing = pairing
         while !Task.isCancelled && !denied && !refused {
             await connect(pairing)
+            // Компьютеру достался другой адрес: ищем его по сертификату, вход и пароль остаются прежними
+            if unreached, !Task.isCancelled, Finder.isHome(pairing.address) {
+                let fingerprint = pairing.fingerprint
+                if let found = await Finder.find({ $0 == fingerprint }), !Task.isCancelled,
+                   found.address != pairing.address, let moved = pairing.moved(to: found.address) {
+                    pairing = moved
+                    moved.save()
+                    continue
+                }
+            }
             try? await Task.sleep(for: .seconds(2))
         }
     }
@@ -91,6 +105,7 @@ final class Connection {
         var request = URLRequest(url: pairing.socketURL)
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         request.setValue(Self.device, forHTTPHeaderField: "X-Device")
+        request.setValue("1", forHTTPHeaderField: "X-Patch")  // умеем вклеивать кусочки экрана
         request.setValue(UIDevice.current.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics), forHTTPHeaderField: "X-Name")
         let socket = session.webSocketTask(with: request)
         socket.maximumMessageSize = 16 << 20
@@ -106,7 +121,7 @@ final class Connection {
         timedOut = false
         // Из мобильной сети адрес в Wi-Fi недоступен, и без этого iOS ждёт ответа целую минуту
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(8))
+            try await Task.sleep(for: .seconds(Finder.isHome(pairing.address) ? 4 : 8))
             guard socket.response == nil else { return }
             timedOut = true
             socket.cancel()
@@ -126,6 +141,7 @@ final class Connection {
                 try? download?.file.close()
                 download = nil
                 denied = dismissed || socket.closeCode.rawValue == 4003 || socket.closeReason == Data("denied".utf8)
+                unreached = socket.response == nil
                 refused = (socket.response as? HTTPURLResponse)?.statusCode == 401
                 let kicked = dismissed || (denied && state == .connected)  // уже управляли — значит, хозяин отключил сам
                 if !Task.isCancelled { state = .failed(timedOut ? Self.noAnswerText : kicked ? Self.kickedText : Self.explain(error, socket, denied: denied)) }
@@ -165,6 +181,9 @@ final class Connection {
             }
         case .data(let data) where data.first == 0x41:  // "A" — кусок звука; кадр экрана начинается с 0xFF
             if soundOn { sound.play(data.dropFirst()) }
+        case .data(let data) where data.first == 0x50:  // "P" — изменившийся кусочек экрана
+            if let base = frame, let image = await canvas.paste(data, over: base) { frame = image }
+            send(["t": "ready"])
         case .data(let data):
             if let image = await UIImage(data: data)?.byPreparingForDisplay() { frame = image }
             send(["t": "ready"])
@@ -346,7 +365,7 @@ final class Connection {
         return noAnswerText
     }
 
-    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и телефон подключён к той же сети Wi-Fi, а не к мобильному интернету. Если компьютер перешёл в другую сеть, его ID сменился: войдите заново с ID из окна ZenTap."
+    static let noAnswerText = "Компьютер не отвечает. Проверьте, что ZenTap на нём запущен и телефон подключён к той же сети Wi-Fi, а не к мобильному интернету."
 }
 
 /// Доверяет только тому сертификату, отпечаток которого был в QR-коде.

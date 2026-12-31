@@ -1,5 +1,7 @@
 """Запуск: python -m unittest. Мышь и клавиатура подменены, компьютер тест не трогает."""
 import asyncio
+import io
+import struct
 import json
 import os
 import re
@@ -203,6 +205,46 @@ class AddressTest(unittest.TestCase):
         self.assertEqual(zentap.pick_address(["8.8.8.8", "169.254.1.1"]), "8.8.8.8")
 
 
+    def test_neighbours_are_searched_only_at_home(self):
+        hosts = zentap.neighbours(["192.168.31.90", "192.168.31.90", "8.8.8.8", "127.0.0.1"])
+        self.assertEqual((len(hosts), hosts[0], hosts[-1]), (254, "192.168.31.1", "192.168.31.254"))
+
+    def test_no_network_is_not_an_error(self):
+        with patch.object(zentap.socket, "socket", side_effect=OSError), patch.object(zentap.subprocess, "run", side_effect=OSError), patch.object(zentap.socket, "gethostbyname_ex", side_effect=OSError):
+            self.assertEqual(zentap.lan_address(), "127.0.0.1")
+
+    def test_new_id_replaces_the_old_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            first = zentap.permanent_id(zentap.credentials(folder)[2])
+            self.assertEqual(first, zentap.permanent_id(zentap.credentials(folder)[2]))  # между запусками не меняется
+            self.assertNotEqual(first, zentap.new_id(folder))
+            self.assertRegex(zentap.show_id(first), r"^\d{3} \d{3} \d{3}$")
+
+
+class FramesTest(unittest.TestCase):
+    def test_light_while_moving_and_sharp_when_still(self):
+        from PIL import ImageDraw
+        blank, moved = Image.new("RGB", (2560, 1600), "white"), Image.new("RGB", (2560, 1600), "black")
+        typed = moved.copy()
+        ImageDraw.Draw(typed).rectangle((100, 100, 140, 140), fill="white")
+        grabs = iter([blank, moved, None, None, None, typed])
+        frames, clock = zentap.Frames(MagicMock(grab=lambda: next(grabs)), 92, patches=True), [100.0]
+        width = lambda data: Image.open(io.BytesIO(data)).width
+        with patch.object(zentap.time, "monotonic", lambda: clock[0]):
+            self.assertEqual([width(frames.next()), width(frames.next())], [1280, 1280])  # движение — лёгкие кадры
+            self.assertIsNone(frames.next())
+            clock[0] += 0.3
+            self.assertEqual(width(frames.next()), 2560)  # замерло — чёткий, один раз
+            self.assertIsNone(frames.next())
+            patch_ = frames.next()  # изменилась буква — идёт только её кусочек, на своё место
+            self.assertEqual((patch_[:1], struct.unpack(">4H", patch_[1:9])), (zentap.PATCH, (98, 98, 46, 46)))
+            self.assertEqual(Image.open(io.BytesIO(patch_[9:])).size, (46, 46))
+            old = zentap.Frames(MagicMock(grab=iter([moved, typed]).__next__), 92)
+            old.next()
+            self.assertEqual(width(old.next()), 2560)  # прежние версии получают целый кадр
+
+
 class ViewerTest(unittest.TestCase):
     def test_id_to_address(self):
         self.assertEqual(viewer.address_of("3 232 235 813"), "192.168.1.37")  # ID прежних версий
@@ -210,7 +252,9 @@ class ViewerTest(unittest.TestCase):
         for address in ("5.1.2.3", "1.2.3.4", "84.54.1.1", "192.168.1.37", "10.1.2.3", "172.20.0.9", "100.101.102.103"):
             self.assertEqual(viewer.address_of(zentap.show_id(zentap.computer_id(address))), address)
         self.assertEqual(len(str(zentap.computer_id("5.1.2.3"))), 10)
-        for wrong in ("", "abc", "123", "999 999", "9999 9999", "99999999999", "4 394 967 296"):
+        self.assertEqual(viewer.address_of(zentap.show_id(zentap.computer_id("58.1.2.3"))), "58.1.2.3")
+        self.assertEqual(len(str(zentap.computer_id("58.1.2.3"))), 10)  # 9 цифр — только постоянный ID
+        for wrong in ("", "abc", "123", "999 999", "9999 9999", "123 456 789", "99999999999", "5 294 967 296"):
             with self.assertRaises(ValueError):
                 viewer.address_of(wrong)
 
@@ -267,12 +311,23 @@ class ViewerTest(unittest.TestCase):
                 stolen.join(10)
                 self.assertIn("другой компьютер", stolen.error)
 
+                # по постоянному ID компьютер находится в сети сам; чужой номер — нет
+                number = zentap.permanent_id(zentap.credentials(Path(folder) / "p")[2])
+                self.assertEqual(asyncio.run(zentap.find(number, ["127.0.0.1"])), "127.0.0.1")
+                self.assertIsNone(asyncio.run(zentap.find(number + 1, ["127.0.0.1"])))
+                with patch.object(zentap, "neighbours", lambda own: ["127.0.0.1"]):
+                    round_trip = viewer.Session(zentap.show_id(number), state["password"], folder=Path(folder))
+                    round_trip.start()
+                    round_trip.join(10)
+                self.assertIn("этого же компьютера", round_trip.error)  # нашёлся, но это он сам
+
                 session = viewer.Session("2130706433", state["password"], folder=Path(folder))
                 session.start()
                 deadline = time.time() + 10
                 while not session.frame and time.time() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(session.frame.startswith(b"\xff\xd8"), session.error)
+                self.assertEqual(session.number, number)  # вошли по адресу — запомнится постоянный ID
                 # файл на тот компьютер и обратно, текст в буфер
                 source = Path(folder) / "туда.bin"
                 source.write_bytes(bytes(range(256)) * 1000)

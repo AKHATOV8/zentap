@@ -30,11 +30,8 @@ def _wait(call):
     return result
 
 
-def _read(sample):
-    """Копирует пиксели кадра; None, если экран не менялся."""
-    pixels = CoreMedia.CMSampleBufferGetImageBuffer(sample)
-    if pixels is None:
-        return None
+def _read(pixels):
+    """Копирует пиксели кадра."""
     Quartz.CVPixelBufferLockBaseAddress(pixels, 1)
     try:
         width, height = Quartz.CVPixelBufferGetWidth(pixels), Quartz.CVPixelBufferGetHeight(pixels)
@@ -63,7 +60,9 @@ class _Output(NSObject, protocols=[objc.protocolNamed("SCStreamOutput"), objc.pr
                 if self.on_audio and (data := _sound(sample)):
                     self.on_audio(data)
                 return
-            self.frame = _read(sample) or self.frame
+            pixels = CoreMedia.CMSampleBufferGetImageBuffer(sample)  # None — экран не менялся
+            if pixels is not None:
+                self.frame = pixels  # копируем только в grab(): копия каждого кадра зря занимала бы процессор
         except Exception as error:  # исключение в обработчике Apple роняет весь процесс
             self.error = repr(error)
 
@@ -100,6 +99,7 @@ class Screen:
         config.setWidth_(width)
         config.setHeight_(round(width * display.height() / display.width()))
         config.setPixelFormat_(BGRA)
+        config.setQueueDepth_(5)  # один кадр держим мы, остальные нужны системе
         config.setShowsCursor_(False)  # курсор рисует телефон, так он плавнее
         config.setMinimumFrameInterval_(CoreMedia.CMTimeMake(1, 30))
         config.setCapturesAudio_(True)
@@ -141,9 +141,9 @@ class Screen:
             self._start(display, self._output.on_audio)
             return None
         frame, self._output.frame = self._output.frame, None
-        if frame:
+        if frame is not None:
             self._restarts = 0
-            width, height, stride, data = frame
+            width, height, stride, data = _read(frame)
             return Image.frombuffer("RGB", (width, height), data, "raw", "BGRX", stride, 1)
 
     def close(self):

@@ -52,9 +52,20 @@ struct Pairing: Equatable {
         return address(fromID: id).map { ($0, 8765) }
     }
 
-    /// ID — это адрес компьютера в сети, записанный одним числом.
-    /// Адрес компьютера по ID. Правила те же, что в host/zentap.py: 6 цифр — 192.168.x.x,
-    /// 8 цифр — 10.x.x.x или 172.16–31.x.x, 9–10 цифр — адрес целиком.
+    /// Постоянный ID компьютера, 9 цифр: получается из его сертификата, как permanent_id в host/zentap.py.
+    nonisolated static func permanentID(_ fingerprint: String) -> Int {
+        100_000_000 + (Int(fingerprint.prefix(12), radix: 16) ?? 0) % 900_000_000
+    }
+
+    /// Тот же компьютер по новому адресу: сеть сменилась, а вход остаётся.
+    func moved(to address: String) -> Pairing? {
+        var parts = URLComponents(url: link, resolvingAgainstBaseURL: false)
+        parts?.host = address
+        return parts?.url.flatMap(Pairing.init)
+    }
+
+    /// Адрес, записанный одним числом: ID прежних версий и «ID через интернет». Правила те же, что в host/zentap.py: 6 цифр — 192.168.x.x,
+    /// 8 цифр — 10.x.x.x или 172.16–31.x.x, 10 цифр — адрес целиком.
     nonisolated static func address(fromID id: String) -> String? {
         let digits = id.filter(\.isNumber)
         guard let number = UInt64(digits) else { return nil }
@@ -66,10 +77,10 @@ struct Pairing: Equatable {
             return dotted(10 << 24 + number - 10_000_000)
         case 8 where (30_000_000..<31_048_576).contains(number):
             return dotted(172 << 24 + 16 << 16 + number - 30_000_000)
-        case 9, 10:
+        case 10:
             if number < 1 << 32 { return dotted(number) }
-            // адрес в интернете короче 9 цифр компьютер сдвигает, чтобы его не спутали с домашним
-            return digits.count == 10 && number - 1 << 32 < 100_000_000 ? dotted(number - 1 << 32) : nil
+            // адрес в интернете короче 10 цифр компьютер сдвигает, чтобы его не спутали с домашним
+            return number - 1 << 32 < 1_000_000_000 ? dotted(number - 1 << 32) : nil
         default:
             return nil
         }
@@ -81,7 +92,8 @@ struct Pairing: Equatable {
         assert(address(fromID: "100 293") == "192.168.1.37" && address(fromID: "3 232 235 813") == "192.168.1.37")
         assert(address(fromID: "1013 1843") == "10.2.3.3" && address(fromID: "3026 2153") == "172.20.0.9")
         assert(address(fromID: "4 378 919 427") == "5.1.2.3" && address(fromID: "1 412 825 345") == "84.54.1.1")
-        assert(address(fromID: "9999 9999") == nil && address(fromID: "4 394 967 296") == nil && address(fromID: "123") == nil)
+        assert(address(fromID: "9999 9999") == nil && address(fromID: "5 294 967 296") == nil && address(fromID: "123 456 789") == nil && address(fromID: "123") == nil)
+        assert(permanentID("0123456789abcdef") == 100_000_000 + 0x0123456789ab % 900_000_000)
     }
     #endif
 
@@ -97,8 +109,20 @@ struct Pairing: Equatable {
     }
 
     static func enter(id: String, password: String) async -> Result<Pairing, EntryError> {
-        guard let (address, port) = endpoint(fromID: id) else { return .failure(.badID) }
-        guard let fingerprint = await CertificateReader.fingerprint(of: address, port: port) else { return .failure(.unreachable) }
+        let address: String, port: Int, fingerprint: String
+        let digits = id.filter(\.isNumber)
+        if digits.count == 9, let number = Int(digits) {
+            var found: (address: String, fingerprint: String)?
+            for _ in 0..<2 where found == nil {  // спящий Wi-Fi и вопрос системы о локальной сети съедают первый обход
+                found = await Finder.find { permanentID($0) == number }
+            }
+            guard let found else { return .failure(.unreachable) }
+            (address, port, fingerprint) = (found.address, 8765, found.fingerprint)
+        } else {
+            guard let known = endpoint(fromID: id) else { return .failure(.badID) }
+            guard let answer = await CertificateReader.fingerprint(of: known.address, port: known.port) else { return .failure(.unreachable) }
+            (address, port, fingerprint) = (known.address, known.port, answer)
+        }
         let password = password.uppercased().filter { $0.isLetter || $0.isNumber }
         let token = await Task.detached { proof(password: password, fingerprint: fingerprint) }.value
         var link = URLComponents()
@@ -150,7 +174,7 @@ nonisolated func sha256Hex(_ certificate: SecCertificate) -> String {
 }
 
 /// Первое знакомство: узнаёт сертификат компьютера и запоминает его; данных не отправляет.
-private nonisolated final class CertificateReader: NSObject, URLSessionDelegate, @unchecked Sendable {
+nonisolated final class CertificateReader: NSObject, URLSessionDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var found: String?
 

@@ -9,6 +9,7 @@ import os
 import plistlib
 import queue
 import socket
+import struct
 import subprocess
 from pathlib import Path
 import sys
@@ -582,10 +583,11 @@ class Main(tk.Tk):
 
         cards = tk.Frame(link, bg=INK)
         cards.pack(fill="x", pady=(0, 16))
-        _, _, _, password = zentap.credentials(zentap.DATA)
+        _, _, fingerprint, password = zentap.credentials(zentap.DATA)
+        self.number = zentap.permanent_id(fingerprint)
         self.address, self.looked = zentap.lan_address(), time.monotonic()
         mine = self._card(cards, "Этот компьютер", side="left", anchor="n")
-        self.id_field = self._value(mine, "ID", zentap.show_id(zentap.computer_id(self.address)), self._refresh_id)
+        self.id_field = self._value(mine, "ID", zentap.show_id(self.number), self._refresh_id)
         self.password_field = self._value(mine, "Пароль", zentap.show_password(password), self._refresh_password)
         self._note(mine, "Введите их в ZenTap на iPhone или втором компьютере в той же сети Wi-Fi. Никому не показывайте: они дают полный доступ.").pack(anchor="w", pady=(20, 9))
         self.far = None  # ID для подключения через интернет: через посредника или Tailscale
@@ -647,7 +649,7 @@ class Main(tk.Tk):
         tk.Label(parent, text=title, bg=SURFACE, fg=MUTED, font=(FONT, 12)).pack(anchor="w", pady=(6, 0))
         row = tk.Frame(parent, bg=SURFACE)
         row.pack(fill="x")
-        field = tk.Entry(row, font=(FONT, 22, "bold"), width=9, relief="flat", bd=0, readonlybackground=SURFACE, fg="white", highlightthickness=0)
+        field = tk.Entry(row, font=(FONT, 20, "bold"), width=10, relief="flat", bd=0, readonlybackground=SURFACE, fg="white", highlightthickness=0)
         field.insert(0, value)
         field.configure(state="readonly")  # поле, а не надпись, чтобы значение можно было выделить и скопировать
         field.pack(side="left")
@@ -666,15 +668,10 @@ class Main(tk.Tk):
         return field
 
     def _refresh_id(self):
-        """ID — адрес компьютера в сети, выдумать новый нельзя: перечитываем сеть и показываем, какой он сейчас."""
-        try:
-            changed = zentap.lan_address() != self.address
-        except OSError:
-            return self._say("Сети сейчас нет. ID появится, когда компьютер подключится к Wi-Fi.", WARN)
-        self.looked = 0  # новый адрес покажет ближайшая проверка сети — сразу, а не через 5 секунд
-        if not changed:
-            self._show(self.id_field, self.id_field.get())
-            self._say("ID прежний. Он зависит от сети: станет другим, если подключиться к другому Wi-Fi.", MUTED)
+        self.number = zentap.new_id(zentap.DATA)
+        self._show(self.id_field, zentap.show_id(self.number))
+        self.restart_host()
+        self._say("Новый ID готов, прежний больше не действует. На телефоне войдите заново.", MUTED)
 
     def _show_far(self, copied=False):
         """Строка «ID через интернет»: видна, пока на компьютере включён Tailscale."""
@@ -753,7 +750,7 @@ class Main(tk.Tk):
     def _remember(self, session, keep=True):
         """Кладёт компьютер в начало списка недавних (или убирает, если ключ больше не подходит)."""
         shown = zentap.show_id(session.number)
-        recent = [e for e in zentap.load_json(zentap.DATA / "recent.json", []) if e["id"] != shown]
+        recent = [e for e in zentap.load_json(zentap.DATA / "recent.json", []) if e["id"] != shown and e.get("fp") != session.fingerprint]
         # shortcut: рядом с ID хранится ключ входа (не пароль), файл доступен только владельцу; перенести в системную связку ключей, если компьютером пользуются несколько человек
         zentap.save_json(zentap.DATA / "recent.json", ([{"id": shown, "token": session.token, "fp": session.fingerprint}] if keep else []) + recent[:4])
         self._show_recent()
@@ -786,7 +783,6 @@ class Main(tk.Tk):
             ok = notice(self, "?", f"«{ask['name']}» хочет управлять этим компьютером", "Разрешайте, только если это ваше устройство. Пароль оно уже ввело верно.", "Разрешить", "Отклонить", color=MINT, careful=True)
             self._order({"answer": ask["ask"], "ok": ok})
         if time.monotonic() - self.looked > 5:
-            # ID — это адрес в сети: сменили Wi-Fi — он другой. Показываем новый, иначе по старому не войти.
             self.looked = time.monotonic()
             threading.Thread(target=self._look_at_network, daemon=True).start()  # в фоне: окно не замирает, если система отвечает долго
         if self.network:
@@ -796,8 +792,6 @@ class Main(tk.Tk):
                 self._show_far()
             if address != self.address:
                 self.address = address
-                self._show(self.id_field, zentap.show_id(zentap.computer_id(address)))
-                self._say("Сеть сменилась — у этого компьютера новый ID. Вводите на телефоне его.", MUTED)  # приём подключений слушает все сети сразу, перезапуск оборвал бы работающее устройство
         problems = []
         if self.host.poll() is not None:
             self.guests = []  # приём подключений не работает — значит, никто не подключён
@@ -980,9 +974,10 @@ class Main(tk.Tk):
             self._say("Проверьте ID: это число из окна ZenTap на другом компьютере.")
             self.id_entry.panel.shake()
             return
+        self.session.guests = [guest["address"] for guest in self.guests]
         # свои адреса берём уже известные: новый запрос сети без сети упал бы и оставил кнопку нерабочей
         own = [self.address] + ([zentap.id_address(str(self.far))] if self.far and self.far >= 10_000_000 else [])
-        if reason := viewer.impossible(self.session.address, [guest["address"] for guest in self.guests], own):
+        if reason := viewer.impossible("127.0.0.1" if self.session.number == self.number else self.session.address, self.session.guests, own):
             self.session = None
             self._say(reason)
             self.id_entry.panel.shake()
@@ -1205,6 +1200,14 @@ class Viewer(tk.Toplevel):
             data, session.frame = session.frame, None
             self.last = Image.open(io.BytesIO(data))
             self.last.load()
+        while session.patches and self.last and not session.frame:  # пришёл новый кадр — кусочки старого уже не нужны
+            try:
+                patch = session.patches.popleft()
+            except IndexError:  # поток связи только что очистил очередь
+                break
+            left, top, _, _ = struct.unpack(">4H", patch[1:9])
+            self.last.paste(Image.open(io.BytesIO(patch[9:])), (left, top))
+            self._drawn = None
         if self.last:
             width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
             scale = min(width / self.last.width, height / self.last.height)

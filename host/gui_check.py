@@ -1,7 +1,7 @@
 """Проверка окон вручную: python gui_check.py. Открывает главное окно со всеми разделами и окно управления
 на пустой временной папке, нажимает кнопки и проверяет, что ни одна не обрезана и не налезает на соседнюю.
 Не в test_zentap.py: открывает настоящие окна и запускает приём подключений."""
-import io, json, sys, tempfile, tkinter.font as tkfont
+import collections, io, json, sys, tempfile, tkinter.font as tkfont
 from pathlib import Path
 
 import zentap
@@ -18,6 +18,8 @@ problems = []
 class Fake:  # вместо подключения к другому компьютеру
     number, address, view_only, input_blocked, owner_busy, connected, listening = 100276, "192.168.1.20", False, False, False, True, False
     chat, remote_files, note, ask, clip, error, said = [], [], "", None, None, "", []
+
+    patches = collections.deque()
 
     def __init__(self):
         data = io.BytesIO()
@@ -97,7 +99,11 @@ def run():
         expect((zentap.DATA / "password").read_text() == main.password_field.get().replace(" ", ""), "Обновление пароля: на диске другой пароль")
     expect(seen != {was}, "Обновление пароля: пароль не меняется")
     refresh_id.action()
-    expect(main.id_field.get() == was_id, "Обновление ID: значение испортилось")
+    expect(main.id_field.get() != was_id and len(main.id_field.get()) == 11, "Обновление ID: номер не сменился")
+    expect(main.id_field.get() == zentap.show_id(zentap.permanent_id(zentap.credentials(zentap.DATA)[2])), "Обновление ID: на диске другой")
+    main.update()
+    expect(main.id_field.xview() == (0.0, 1.0), "Обновление ID: номер не помещается в поле")
+    layout(main, "Главное окно с новым ID")
     zentap.internet_id = lambda folder, found: 1684366951  # окно перечитывает адреса каждые 5 секунд
     main.far = 1684366951  # как будто включён Tailscale: появляется строка «ID через интернет»
     main._show_far()
@@ -166,6 +172,11 @@ def run():
         controls = layout(viewer, f"Окно управления {size}")
     for text in ("Отправить файл", "Забрать файл", "Чат", "Отключиться", "Звук выключен"):
         expect(any(getattr(w, "text", "") == text for w in controls), f"Окно управления: нет кнопки «{text}»")
+    red = io.BytesIO()
+    Image.new("RGB", (20, 10), "#ff0000").save(red, "JPEG")
+    session.patches = collections.deque([b"P" + app.struct.pack(">4H", 100, 50, 20, 10) + red.getvalue()])
+    viewer._tick()
+    expect(viewer.last.getpixel((110, 55))[0] > 200 and viewer.last.getpixel((90, 55))[0] < 60, "Окно управления: кусочек экрана не вклеился на место")
     viewer.sound.action()
     viewer._tick()
     expect(session.listening and viewer.sound.text == "Звук включён", "Окно управления: звук не включился")

@@ -15,6 +15,7 @@ import os
 import secrets
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from urllib.parse import unquote, urlencode
 from urllib.request import urlopen
 
 import qrcode
+from PIL import ImageChops
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -48,7 +50,7 @@ PORT = 8765
 RELAY = os.environ.get("ZENTAP_RELAY", "")  # адрес своего сервера-посредника; пусто — из интернета только через Tailscale
 RELAYED = set()  # локальные порты соединений, пришедших через посредника
 # Качество картинки: наибольшая ширина кадра и качество JPEG
-QUALITY = {"low": (1280, 50), "normal": (2048, 80), "high": (3840, 92)}  # ширина кадра и качество JPEG
+QUALITY = {"low": (1280, 50), "normal": (2560, 80), "high": (3840, 92)}  # ширина кадра и качество JPEG
 # confirm включён сразу: пароль из 4 цифр можно подобрать, перехватив один вход в той же сети, а без «Разрешить» чужое устройство всё равно не войдёт
 DEFAULTS = {"quality": "normal", "view_only": False, "confirm": True, "auto_update": True}  # auto_update читает только окно
 SAVE = Path.home() / "Downloads" / "ZenTap"  # сюда складываются принятые файлы
@@ -179,10 +181,7 @@ def input_allowed():
     return bool(AXIsProcessTrusted())
 
 
-def _jpeg(screen, quality):
-    image = screen.grab()
-    if image is None:
-        return None
+def _jpeg(image, quality):
     out = io.BytesIO()
     # Начиная с «Обычной» цвет не огрубляем: иначе мелкий текст на экране выходит мутным
     image.save(out, "JPEG", quality=quality, subsampling=0 if quality >= 80 else 2)
@@ -406,22 +405,85 @@ class Owner:
 owner = Owner()
 
 
-async def _send_screen(ws, screen, control, ready, worker, quality):
+PATCH = b"P"  # первый байт кусочка экрана; дальше x, y, ширина, высота по 2 байта и JPEG
+
+
+class Frames:
+    """Готовит кадры. Изменилось немного — идёт только этот кусочек; движение — лёгкие кадры,
+    чтобы картинка не вставала; экран замер — досылается чёткий."""
+
+    LIGHT, STILL = (1280, 60), 0.25  # наименьшая ширина и качество лёгкого кадра; через сколько секунд покоя идёт чёткий
+
+    def __init__(self, screen, quality, patches=False):
+        self.screen, self.quality = screen, quality
+        self.patches = patches  # устройства до 1.10 кусочков не понимают
+        self.seen = self.sharp = None  # прошлый уменьшенный кадр; полный кадр, который ещё не показали чётко
+        self.full = False  # на том конце сейчас чёткая картинка, в неё можно вклеивать кусочки
+        self.changed = 0.0
+
+    def next(self):
+        """Следующее сообщение с картинкой или None, если показывать нечего. Вызывать из потока захвата."""
+        image = self.screen.grab()
+        if image is None:
+            if self.sharp and time.monotonic() - self.changed >= self.STILL:
+                return self._whole(self.sharp)
+            return None
+        self.changed = time.monotonic()
+        width, light = self.LIGHT
+        factor = max(1, image.width // width)
+        small = image.reduce(factor) if factor > 1 else image
+        seen, self.seen = self.seen, small
+        if seen and seen.size == small.size:
+            box = ImageChops.difference(seen, small).getbbox()
+            if box is None and self.full:
+                return None
+            left, top, right, bottom = box or (0, 0, 0, 0)
+            if (right - left) * (bottom - top) < small.width * small.height / 4:
+                if not (self.full and self.patches):
+                    return self._whole(image)
+                # запас в точку по краям: уменьшение могло скрыть край изменения
+                left, top = max(0, left - 1) * factor, max(0, top - 1) * factor
+                right, bottom = min(image.width, (right + 1) * factor), min(image.height, (bottom + 1) * factor)
+                return PATCH + struct.pack(">4H", left, top, right - left, bottom - top) + _jpeg(image.crop((left, top, right, bottom)), self.quality)
+        if self.quality <= light:
+            return self._whole(image)
+        self.sharp, self.full = image, False
+        return _jpeg(small, light)
+
+    def _whole(self, image):
+        self.sharp, self.full = None, True
+        return _jpeg(image, self.quality)
+
+
+async def _send_frames(ws, screen, ready, worker, quality):
     """Следующий кадр уходит только после ответа телефона, поэтому задержка не копится."""
-    loop, last, yielded = asyncio.get_running_loop(), None, False
+    loop, frames = asyncio.get_running_loop(), Frames(screen, quality, "X-Patch" in ws.request.headers)
+    while True:
+        await ready.wait()
+        if frame := await loop.run_in_executor(worker, frames.next):
+            ready.clear()
+            await ws.send(frame)
+        else:
+            await asyncio.sleep(1 / 60)
+
+
+async def _send_cursor(ws, control):
+    """Курсор идёт отдельно от кадров: он не ждёт, пока сожмётся картинка."""
+    last, yielded = None, False
+    while True:
+        if owner.active != yielded:  # управляющий видит, что хозяин взял управление, и когда отпустил
+            yielded = owner.active
+            await ws.send('"owner"' if yielded else '"free"')
+        cursor = control.cursor()
+        if cursor != last:
+            last = cursor
+            await ws.send(json.dumps(cursor))
+        await asyncio.sleep(1 / 30)
+
+
+async def _send_screen(ws, screen, control, ready, worker, quality):
     try:
-        while True:
-            if owner.active != yielded:  # управляющий видит, что хозяин взял управление, и когда отпустил
-                yielded = owner.active
-                await ws.send('"owner"' if yielded else '"free"')
-            cursor = control.cursor()
-            if cursor != last:
-                last = cursor
-                await ws.send(json.dumps(cursor))
-            if ready.is_set() and (frame := await loop.run_in_executor(worker, _jpeg, screen, quality)):
-                ready.clear()
-                await ws.send(frame)
-            await asyncio.sleep(1 / 30)
+        await asyncio.gather(_send_cursor(ws, control), _send_frames(ws, screen, ready, worker, quality))
     except ConnectionClosed:
         pass
     except Exception:
@@ -626,10 +688,10 @@ def proof(password, fingerprint):
 
 
 def computer_id(address):
-    """ID компьютера — его адрес в сети, записанный коротким числом.
+    """Адрес в сети, записанный коротким числом: ID прежних версий и «ID через интернет».
 
     6 цифр для домашних сетей 192.168.x.x, 8 цифр для 10.x.x.x и 172.16–31.x.x;
-    для остальных адресов (например, VPN) — адрес целиком, 9–10 цифр.
+    для остальных адресов (например, VPN) — адрес целиком, 10 цифр.
     """
     a, b, c, d = ipaddress.IPv4Address(address).packed
     if (a, b) == (192, 168):
@@ -639,8 +701,59 @@ def computer_id(address):
     if a == 172 and 16 <= b <= 31:
         return 30_000_000 + (b - 16) * 65536 + c * 256 + d
     number = int(ipaddress.IPv4Address(address))
-    # короче 9 цифр такой ID спутали бы с домашним адресом, поэтому сдвигаем его за пределы адресов: всегда 10 цифр
-    return number if number >= 100_000_000 else number + 2**32
+    # короче 10 цифр такой ID спутали бы с домашним или постоянным, поэтому сдвигаем его за пределы адресов
+    return number if number >= 10**9 else number + 2**32
+
+
+def permanent_id(fingerprint):
+    """Постоянный ID компьютера, 9 цифр. Получается из его сертификата, поэтому не меняется вместе с сетью."""
+    return 100_000_000 + int(fingerprint[:12], 16) % 900_000_000
+
+
+def new_id(folder):
+    """Выдаёт компьютеру новый ID вместе с новым сертификатом: прежний ID и сохранённые входы больше не действуют."""
+    (folder / "identity.pem").unlink(missing_ok=True)
+    return permanent_id(credentials(folder)[2])
+
+
+def neighbours(own):
+    """Адреса, где искать компьютер: соседи по каждой домашней сети этого."""
+    # shortcut: в сетях крупнее 254 адресов видны только ближайшие; для офисов понадобится объявление по Bonjour
+    networks = dict.fromkeys(ipaddress.ip_network(f"{a}/24", strict=False) for a in own if any(ipaddress.ip_address(a) in home for home in HOME))
+    return [str(host) for network in networks for host in network.hosts()]
+
+
+async def find(number, hosts=None):
+    """Адрес компьютера с этим постоянным ID в домашней сети или None."""
+    loop = asyncio.get_running_loop()
+    hosts = hosts or neighbours(await loop.run_in_executor(None, addresses))
+    trust_any = ssl._create_unverified_context()  # здесь только узнаём сертификат, ничего не отправляя
+    turn = asyncio.Semaphore(100)  # система разрешает программе около 250 соединений сразу
+
+    async def ask(host):
+        async with turn:
+            try:
+                _, writer = await asyncio.wait_for(asyncio.open_connection(host, PORT), 1.5)
+            except (OSError, TimeoutError):
+                return None
+            try:
+                await asyncio.wait_for(writer.start_tls(trust_any), 6)
+                certificate = writer.get_extra_info("ssl_object").getpeercert(True)
+            except (OSError, TimeoutError):
+                return None
+            finally:
+                writer.close()
+        return host if permanent_id(hashlib.sha256(certificate).hexdigest()) == number else None
+
+    tasks = [asyncio.create_task(ask(host)) for host in hosts]
+    try:
+        for answer in asyncio.as_completed(tasks):
+            if host := await answer:
+                return host
+    finally:
+        for task in tasks:
+            task.cancel()
+    return None
 
 
 def id_endpoint(text):
@@ -753,9 +866,9 @@ def id_address(text):
         return str(ipaddress.IPv4Address((10 << 24) + number - 10_000_000))
     if len(digits) == 8 and 0 <= number - 30_000_000 < 16 * 65536:
         return str(ipaddress.IPv4Address((172 << 24) + (16 << 16) + number - 30_000_000))
-    if len(digits) in (9, 10) and number < 2**32:
+    if len(digits) == 10 and number < 2**32:
         return str(ipaddress.IPv4Address(number))
-    if len(digits) == 10 and number - 2**32 < 100_000_000:
+    if len(digits) == 10 and number - 2**32 < 10**9:
         return str(ipaddress.IPv4Address(number - 2**32))
     raise ValueError(text)
 
@@ -808,6 +921,7 @@ def pick_address(candidates):
     return next((a for a in candidates if home(a)), candidates[0])
 
 
+HOME = [ipaddress.ip_network(n) for n in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
 FAR = ipaddress.ip_network("100.64.0.0/10")  # адреса Tailscale: по ним компьютер виден из любой сети
 
 
@@ -822,19 +936,26 @@ def from_internet(address):
 
 def addresses():
     """Все адреса этого компьютера; первым — тот, через который он выходит в сеть."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect(("192.0.2.1", 9))  # пакеты не отправляются, только выбирается сетевой интерфейс
-        candidates = [s.getsockname()[0]]
+    candidates = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # пакеты не отправляются, только выбирается сетевой интерфейс
+            candidates.append(s.getsockname()[0])
+    except OSError:  # сети сейчас нет: ZenTap всё равно должен открыться
+        pass
     # При включённом VPN выбранный интерфейс — туннель, поэтому добавляем остальные адреса компьютера
     try:
         if MAC:
             lines = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout.splitlines()
-            candidates += [line.split()[1] for line in lines if line.strip().startswith("inet ")]
+            found = [line.split() for line in lines if line.strip().startswith("inet ")]
+            # «-->» — туннель VPN: по его адресу соседи компьютер не найдут, кроме Tailscale
+            tunnels = {words[1] for words in found if "-->" in words and ipaddress.ip_address(words[1]) not in FAR}
+            candidates = [a for a in [*candidates, *(words[1] for words in found)] if a not in tunnels]
         else:
             candidates += socket.gethostbyname_ex(socket.gethostname())[2]
     except (OSError, subprocess.SubprocessError):
         pass
-    return candidates
+    return candidates or ["127.0.0.1"]
 
 
 def lan_address():
@@ -870,9 +991,8 @@ async def main(on_ask=None, on_guests=None, on_chat=None):
     owner.watch()
     access.loop = asyncio.get_running_loop()
     token, tls, fingerprint, password = credentials(DATA)
-    # shortcut: ID — это адрес в локальной сети, он меняется вместе с IP и не работает через интернет; для этого нужен свой сервер-посредник
     address = sys.argv[1] if len(sys.argv) > 1 else lan_address()
-    number = show_id(computer_id(address))
+    number = show_id(permanent_id(fingerprint))
     link = f"zentap://{address}:{PORT}?" + urlencode({"name": socket.gethostname().removesuffix(".local"), "token": token, "fp": fingerprint})
     async with serve(client, "0.0.0.0", PORT, ssl=tls, process_request=check_token(token), max_size=512 * 1024, compression=None):
         sharing = asyncio.create_task(share_clipboard())  # ссылка хранится, иначе задачу соберёт сборщик мусора

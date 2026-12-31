@@ -131,7 +131,7 @@ struct WelcomeView: View {
                 .appearing(shown, delay: 0)
 
                 VStack(alignment: .leading, spacing: 16) {
-                    field("ID компьютера", prompt: "123 456", text: $id, focus: .id)
+                    field("ID компьютера", prompt: "123 456 789", text: $id, focus: .id)
                         .keyboardType(.numberPad)
                         .onChange(of: id) { failed = nil }  // начали исправлять — красный уходит
                     field("Пароль", prompt: "1234", text: $password, focus: .password)
@@ -175,7 +175,7 @@ struct WelcomeView: View {
                 .sensoryFeedback(.success, trigger: succeeded) { _, new in new }
                 .sensoryFeedback(.selection, trigger: focus)
 
-                Text("ID и пароль показывает ZenTap на компьютере. Телефон и компьютер должны быть в одной сети Wi-Fi. Из другой сети вводите «ID через интернет». Можно и просто навести «Камеру» на QR-код.")
+                Text("ID и пароль показывает ZenTap на компьютере. ID постоянный: телефон сам найдёт компьютер в своей сети Wi-Fi. Из другой сети вводите «ID через интернет». Можно и просто навести «Камеру» на QR-код.")
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .multilineTextAlignment(.center)

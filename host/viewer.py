@@ -1,6 +1,7 @@
 """Подключение к другому компьютеру с ZenTap: принимает кадры, отправляет команды."""
 import asyncio
 import base64
+import collections
 import hashlib
 import ipaddress
 import json
@@ -63,6 +64,10 @@ def impossible(address, guests, own=None):
     return None
 
 
+class Impossible(Exception):
+    """Подключаться туда нельзя; текст — причина словами."""
+
+
 class Session(threading.Thread):
     """Связь с удалённым компьютером в отдельном потоке.
 
@@ -72,8 +77,11 @@ class Session(threading.Thread):
 
     def __init__(self, computer_id, password="", token=None, folder=zentap.DATA, fingerprint=None):
         super().__init__(daemon=True)
-        self.address, self.port = zentap.id_endpoint(computer_id)
-        self.number = int("".join(c for c in computer_id if c.isdigit()))  # ID так, как его ввели
+        digits = "".join(c for c in computer_id if c.isdigit())
+        self.permanent = len(digits) == 9  # адрес такого компьютера ищем в сети, остальные ID — сам адрес
+        self.address, self.port = (None, zentap.PORT) if self.permanent else zentap.id_endpoint(computer_id)
+        self.number = int(digits)
+        self.guests = []  # адреса тех, кто управляет этим компьютером: к ним подключаться нельзя
         self.password = "".join(c for c in password.upper() if c.isalnum())
         self.token, self.folder = token, folder
         self.fingerprint = fingerprint  # отпечаток компьютера, которому принадлежит сохранённый ключ
@@ -81,6 +89,7 @@ class Session(threading.Thread):
         self.connected = self.waiting = self.input_blocked = self.view_only = self.refused = False
         self.kicked = False  # хозяин того компьютера сам отключил нас
         self.owner_busy = False  # хозяин того компьютера сейчас сам работает мышью: наши команды не действуют
+        self.patches = collections.deque()  # кусочки экрана, которые окно ещё не вклеило
         self.chat = []  # сообщения хозяина, которые окно ещё не показало
         self.clip = None  # текст, скопированный на том компьютере и ещё не положенный в наш буфер обмена
         self.remote_files = []  # имена файлов, скопированных на том компьютере
@@ -98,6 +107,8 @@ class Session(threading.Thread):
                 401: "Неверный пароль.",
                 429: "Слишком много неверных попыток. Тот компьютер на время закрыл вход: попробуйте позже.",
             }.get(refused.response.status_code, "Компьютер отклонил подключение.")
+        except Impossible as reason:
+            self.error = str(reason)
         except PermissionError:
             self.error = "Подключение не разрешили на том компьютере."
         except ConnectionClosed as closed:
@@ -120,6 +131,12 @@ class Session(threading.Thread):
 
     async def _run(self):
         self._loop = asyncio.get_running_loop()
+        if self.permanent:
+            self.address = await zentap.find(self.number)
+            if not self.address:
+                raise OSError("в этой сети такого компьютера нет")
+            if reason := impossible(self.address, self.guests):
+                raise Impossible(reason)
         target = (self.address, self.port)
         pem = await self._loop.run_in_executor(None, lambda: ssl.get_server_certificate(target, timeout=6))
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
@@ -131,10 +148,13 @@ class Session(threading.Thread):
         if self.token and fingerprint != self.fingerprint:
             raise ssl.SSLError("по этому адресу отвечает другой компьютер")  # сохранённый ключ чужому не отдаём
         self.fingerprint = fingerprint
+        if self.port == zentap.PORT and not zentap.from_internet(self.address):
+            self.number = zentap.permanent_id(fingerprint)  # вошли по прежнему ID — запоминаем постоянный
         self.token = self.token or zentap.proof(self.password, fingerprint)
         headers = {
             "Authorization": f"Bearer {self.token}",
             "X-Device": zentap.device_id(self.folder),
+            "X-Patch": "1",  # умеем вклеивать кусочки экрана
             "X-Name": quote(socket.gethostname().removesuffix(".local")),
         }
         url = f"wss://{self.address}:{self.port}"
@@ -144,7 +164,11 @@ class Session(threading.Thread):
                 if isinstance(message, bytes) and message[:1] == zentap.SOUND:
                     if self._player:
                         self._player.play(message[1:])
+                elif isinstance(message, bytes) and message[:1] == zentap.PATCH:
+                    self.patches.append(message)
+                    await ws.send('{"t":"ready"}')
                 elif isinstance(message, bytes):
+                    self.patches.clear()  # новый кадр уже содержит их
                     self.frame, self.connected, self.waiting = message, True, False
                     await ws.send('{"t":"ready"}')
                 elif message == '"wait"':
